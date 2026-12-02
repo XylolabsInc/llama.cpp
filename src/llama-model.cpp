@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-cparams.h"
+#include "llama-adapter-loop.h"
 #include "llama-model-loader.h"
 
 #include "llama-kv-cache.h"
@@ -3468,7 +3469,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            cparams.loop ? cparams.loop->extra_layers : std::vector<uint32_t>{});
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

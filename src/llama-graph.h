@@ -1254,6 +1254,8 @@ struct llm_graph_context {
                       int   il,
                      bool   reshape = true) const;
 
+    ggml_tensor * build_ffn_swiglu(ggml_tensor * gate, ggml_tensor * up, int il) const;
+
     ggml_tensor * build_ffn(
              ggml_tensor * cur,
              ggml_tensor * up,
@@ -1391,7 +1393,8 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+                    int   cache_il = -1) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

@@ -102,7 +102,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         layer_types = hp["layer_types"]
         # the MTP block is a full-attention QSA layer too
         self.gguf_writer.add_attention_compress_ratios(
-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
+            [ratio if layer_types[i] in ("full_attention", "indexed_attention") else 0 for i in range(n_layer)]
             + [ratio] * (self.block_count - n_layer)
         )
 

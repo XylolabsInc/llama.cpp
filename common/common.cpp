@@ -1144,7 +1144,8 @@ struct common_init_result::impl {
 
     common_threadpools threadpools;
 
-    llama_model_ptr   model;
+    llama_model_ptr model;
+    std::unique_ptr<llama_adapter_loop, decltype(&llama_adapter_loop_free)> loop{nullptr, llama_adapter_loop_free};
     llama_context_ptr context;
 
     std::vector<llama_adapter_lora_ptr> lora;
@@ -1275,6 +1276,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    if (params.loop_passes != 0 && params.loop_adapter.empty()) {
+        COM_ERR("%s", "--loop-passes requires --loop-adapter\n");
+        return;
+    }
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
@@ -1333,6 +1338,16 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     // load and optionally apply lora adapters
+    if (!params.loop_adapter.empty()) {
+        pimpl->loop.reset(llama_adapter_loop_init(model, params.loop_adapter.c_str()));
+        if (!pimpl->loop) {
+            COM_ERR("failed to load loop adapter '%s'\n", params.loop_adapter.c_str());
+            return;
+        }
+        cparams.loop_adapter = pimpl->loop.get();
+        cparams.loop_passes = params.loop_passes;
+    }
+
     for (auto & la : params.lora_adapters) {
         llama_adapter_lora_ptr lora;
         lora.reset(llama_adapter_lora_init(model, la.path.c_str()));

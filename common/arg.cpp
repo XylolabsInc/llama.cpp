@@ -14,6 +14,7 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -2945,6 +2946,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),
         [](common_params & params, bool value) {
             params.no_op_offload = !value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-adapter"}, "FNAME",
+        "load a qwen4exp loop adapter GGUF",
+        [](common_params & params, const std::string & value) { params.loop_adapter = value; }
+    ));
+    add_opt(common_arg(
+        {"--loop-passes"}, "N",
+        "core passes (1 = stock, default from loop adapter)",
+        [](common_params & params, const std::string & value) {
+            int passes = 0;
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, passes);
+            if (parsed.ec != std::errc() || parsed.ptr != end || passes < 1 || passes > 8) {
+                throw std::invalid_argument("loop passes must be in [1, 8]");
+            }
+            params.loop_passes = passes;
         }
     ));
     add_opt(common_arg(

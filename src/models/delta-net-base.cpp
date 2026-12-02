@@ -206,7 +206,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         ggml_tensor *        g,
         ggml_tensor *        b,
         ggml_tensor *        s,
-        int                  il) {
+        int                  il,
+        int                  cache_il) {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();
@@ -226,9 +227,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     // the pending inputs of the cells: k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend] (the gates,
     // then the betas). The views of the ubatch cells keep the strides of these 4D views, so that -sm tensor can split
     // them by heads
-    ggml_tensor * spk  = mctx_cur->get_spk_l(il);
-    ggml_tensor * spv  = mctx_cur->get_spv_l(il);
-    ggml_tensor * spgb = mctx_cur->get_spgb_l(il);
+    ggml_tensor * spk  = mctx_cur->get_spk_l(cache_il);
+    ggml_tensor * spv  = mctx_cur->get_spv_l(cache_il);
+    ggml_tensor * spgb = mctx_cur->get_spgb_l(cache_il);
 
     ggml_tensor * ck  = ggml_reshape_4d(ctx0, spk,  S_k, H_k,   n_pend, spk->ne[1]);
     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
@@ -293,9 +294,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        g,
         ggml_tensor *        b,
         ggml_tensor *        s,
-        int                  il) {
+        int                  il,
+        int                  cache_il) {
     if (cparams.rs_replay) {
-        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
+        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il, cache_il < 0 ? il : cache_il);
     }
 
     // a rollback replays the kept tokens, the gdn op does not write state snapshots

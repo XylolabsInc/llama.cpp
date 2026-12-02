@@ -26,7 +26,8 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
                          bool   rs_replay,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+        const std::vector<uint32_t> & extra_layers = {});
 
     ~llama_memory_recurrent() = default;
 

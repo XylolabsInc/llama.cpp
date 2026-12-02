@@ -80,7 +80,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        g,
             ggml_tensor *        b,
             ggml_tensor *        s,
-            int                  il);
+            int                  il,
+            int                  cache_il = -1);
 
     // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
     // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
@@ -105,7 +106,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        g,
             ggml_tensor *        b,
             ggml_tensor *        s,
-            int                  il);
+            int                  il,
+            int                  cache_il);
 };
 
 struct llm_build_lfm_base : public llm_graph_context {
@@ -3095,6 +3097,19 @@ struct llama_model_qwen4exp : public llama_model_base {
         struct no_build {};
         graph(const llm_graph_params & params, no_build) :
             llm_build_delta_net_base(params) {}
+
+        int loop_pass = 0;
+        int cache_slot = -1;
+        std::string loop_prefix;
+
+        int state_layer(int il) const { return cache_slot < 0 ? il : cache_slot; }
+        ggml_tensor * loop_weight(const std::string & name) const;
+        ggml_tensor * loop_coeff(const std::string & name) const;
+        ggml_tensor * loop_norm(ggml_tensor * x, const std::string & name) const;
+        ggml_tensor * loop_entry(ggml_tensor * anchor, ggml_tensor * prev) const;
+        ggml_tensor * loop_mix(ggml_tensor * x, ggml_tensor * prev) const;
+        ggml_tensor * loop_delta(ggml_tensor * x, const char * projection) const;
+        ggml_tensor * loop_mm(ggml_tensor * weight, ggml_tensor * x, const char * projection) const;
 
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         struct hc_mix {

@@ -374,6 +374,8 @@ extern "C" {
 
     // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
     //       https://github.com/ggml-org/llama.cpp/pull/7544
+    struct llama_adapter_loop;
+
     struct llama_context_params {
         uint32_t n_ctx;                 // text context, 0 = from model
         uint32_t n_batch;               // logical maximum batch size that can be submitted to llama_decode
@@ -436,6 +438,10 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // Attach at creation so each core visit gets independent memory.
+        struct llama_adapter_loop * loop_adapter;
+        int32_t loop_passes; // 0 = adapter default, 1 = stock graph
     };
 
     struct llama_model_tensor_override {
@@ -712,6 +718,10 @@ extern "C" {
     //
     // Adapters
     //
+
+    // The model must outlive the adapter and its contexts. A context retains the weights after handle release.
+    LLAMA_API struct llama_adapter_loop * llama_adapter_loop_init(struct llama_model * model, const char * path);
+    LLAMA_API void llama_adapter_loop_free(struct llama_adapter_loop * adapter);
 
     // Load a LoRA adapter from file
     // The adapter is valid as long as the associated model is not freed

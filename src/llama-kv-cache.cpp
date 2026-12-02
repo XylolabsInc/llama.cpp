@@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+        const std::vector<uint32_t> & extra_layers) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -99,7 +100,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    const uint32_t n_layer = hparams.n_layer_all;
+    const uint32_t n_layer = hparams.n_layer_all + extra_layers.size();
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -162,7 +163,8 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
-    for (uint32_t il = 0; il < n_layer; il++) {
+    for (uint32_t slot = 0; slot < n_layer; ++slot) {
+        const uint32_t il = slot < hparams.n_layer_all ? slot : extra_layers[slot - hparams.n_layer_all];
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
             continue;
@@ -182,10 +184,11 @@ llama_kv_cache::llama_kv_cache(
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
                         layer_share.k->data, layer_share.v->data);
 
-                map_layer_ids[il] = layers.size();
+                map_layer_ids[slot] = layers.size();
 
                 layers.push_back(layer_share);
                 layers.back().il = il;
+                layers.back().slot = slot;
 
                 continue;
             }
@@ -233,8 +236,8 @@ llama_kv_cache::llama_kv_cache(
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
-        has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
-        has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+        has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, slot);
+        has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, slot);
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
@@ -244,9 +247,9 @@ llama_kv_cache::llama_kv_cache(
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
-        map_layer_ids[il] = layers.size();
+        map_layer_ids[slot] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.push_back({ il, slot, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
     }
 
     if (reuse) {
@@ -398,7 +401,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
-            ggml_format_name(rot, "cache_%s%s_rot_l%d", name_tag, is_k ? "k" : "v", layer.il);
+            ggml_format_name(rot, "cache_%s%s_rot_l%d", name_tag, is_k ? "k" : "v", layer.slot);
             (is_k ? layer.k_rot : layer.v_rot) = rot;
         }
     }
@@ -1406,6 +1409,9 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+    if (il >= (int32_t) hparams.n_layer_all) {
+        il = layers[ikv].il;
+    }
     auto * k = layers[ikv].k;
 
     const uint64_t kv_size      = get_size();
@@ -1426,6 +1432,9 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+    if (il >= (int32_t) hparams.n_layer_all) {
+        il = layers[ikv].il;
+    }
     auto * v = layers[ikv].v;
 
     const uint64_t kv_size      = get_size();
@@ -1597,7 +1606,9 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
 std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
     std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
-        res[il] = layers[idx].k_rot;
+        if (il < (int32_t) res.size()) {
+            res[il] = layers[idx].k_rot;
+        }
     }
     return res;
 }
@@ -1605,7 +1616,9 @@ std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
 std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
     std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
-        res[il] = layers[idx].v_rot;
+        if (il < (int32_t) res.size()) {
+            res[il] = layers[idx].v_rot;
+        }
     }
     return res;
 }

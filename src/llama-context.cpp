@@ -217,6 +217,10 @@ llama_context::llama_context(
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
+    if (params.loop_adapter && params.loop_passes > 1 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        loop = std::make_unique<llama_loop_context>(params.loop_adapter->state, params.loop_passes);
+        cparams.loop = loop.get();
+    }
     cparams.ctx_type          = params.ctx_type;
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
@@ -382,7 +386,11 @@ llama_context::llama_context(
         cparams.kv_unified = true;
     }
 
-    cparams.moe_cache_size      = params.moe_cache_size;
+    // Cache slot maps are keyed by physical layer, which repeated passes share.
+    cparams.moe_cache_size      = cparams.loop ? 0 : params.moe_cache_size;
+    if (cparams.loop && params.moe_cache_size > 0) {
+        LLAMA_LOG_WARN("%s: disabling the MoE cache for repeated loop passes\n", __func__);
+    }
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     // resolved after flash attention, see resolve_fused_ops()
@@ -2905,9 +2913,17 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes() const {
-    uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    uint64_t res = std::max<uint64_t>(1024, uint64_t(model.graph_nodes_per_tensor())*model.n_tensors());
+    const uint32_t visits = cparams.loop ? cparams.loop->passes : 1;
+    if (const auto * loop = cparams.loop) {
+        // Each extra block needs its base graph, mixer and up to nine loop projections.
+        // Coda has the projections once; each extra pass also has a workspace entry.
+        res += (res/model.hparams.n_layer() + 128)*loop->extra_layers.size();
+        res += 128*loop->adapter->coda + 32*(visits - 1);
+    }
     for (const auto & lora : model.loras) {
-        res += lora->get_n_nodes();
+        // All ordinary LoRA targets could be in the repeated core.
+        res += uint64_t(lora->get_n_nodes())*visits;
     }
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
@@ -2918,14 +2934,17 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        res += uint64_t(llama_sampler_backend_n_nodes(sampler)) * cparams.n_outputs_max_per_seq;
     }
 
     if (cparams.training) {
         res *= 4;
     }
 
-    return res;
+    if (res > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("graph node capacity exceeds ggml's integer range");
+    }
+    return static_cast<uint32_t>(res);
 }
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
@@ -3144,6 +3163,11 @@ ggml_status llama_context::graph_compute(
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+
+    // A later pass can route to different experts from the same physical weights.
+    if (lctx->cparams.loop) {
+        return false;
+    }
 
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
@@ -4446,6 +4470,8 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.loop_adapter                =*/ nullptr,
+        /*.loop_passes                 =*/ 0,
     };
 
     return result;
@@ -4457,6 +4483,25 @@ llama_context * llama_init_from_model(
     if (!model) {
         LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
         return nullptr;
+    }
+
+    if (!params.loop_adapter && params.loop_passes != 0) {
+        LLAMA_LOG_ERROR("%s: loop_passes requires a loop adapter\n", __func__);
+        return nullptr;
+    }
+    if (params.loop_adapter) {
+        const auto & state = *params.loop_adapter->state;
+        if (&state.model != model) {
+            LLAMA_LOG_ERROR("%s: loop adapter belongs to a different model\n", __func__);
+            return nullptr;
+        }
+        if (params.loop_passes == 0) {
+            params.loop_passes = state.count;
+        }
+        if (params.loop_passes < 1 || params.loop_passes > state.max_passes) {
+            LLAMA_LOG_ERROR("%s: loop pass count outside adapter range [1, %d]\n", __func__, state.max_passes);
+            return nullptr;
+        }
     }
 
     if (params.n_batch == 0 && params.n_ubatch == 0) {

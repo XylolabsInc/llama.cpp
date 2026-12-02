@@ -116,7 +116,8 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        const std::vector<uint32_t> & extra_layers = {});
 
     ~llama_kv_cache() = default;
 
@@ -279,6 +280,7 @@ private:
         // layer index in the model
         // note: can be different from the layer index in the KV cache
         uint32_t il;
+        uint32_t slot; // logical layer, including repeat passes
 
         ggml_tensor * k;
         ggml_tensor * v;

@@ -20,6 +20,8 @@ struct llama_cparams {
     int32_t  n_threads;       // number of threads to use for generation
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
+    const struct llama_loop_context * loop = nullptr;
+
     int32_t  nextn_layer_offset = 0;
 
     float rope_freq_base;

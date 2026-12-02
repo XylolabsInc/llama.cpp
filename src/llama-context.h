@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
+#include "llama-adapter-loop.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
@@ -337,6 +338,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    std::unique_ptr<llama_loop_context> loop;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
