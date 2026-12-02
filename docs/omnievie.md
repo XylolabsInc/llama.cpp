@@ -1,6 +1,6 @@
 # OmniEVIE support for llama.cpp
 
-Requirements: llama.cpp b12811 as the base, CMake 3.14 or newer (3.18 with CUDA), a C++17 compiler, and for NVIDIA GPUs the CUDA Toolkit 11.8 or newer. Apply with `git apply omnievie-llamacpp-v3.patch` (8 files, +221 lines).
+Requirements: llama.cpp b12811 as the base, CMake 3.14 or newer (3.18 with CUDA), a C++17 compiler, and for NVIDIA GPUs the CUDA Toolkit 11.8 or newer.
 
 What it adds:
 
@@ -15,13 +15,13 @@ Agreement with the model card and the reference pipeline (sentence-transformers 
 - An image document gives the same token count as sentence-transformers.
 - On a 128-query x 64-page sample, BF16 per-token cosine to the fp32 reference is 0.9994 (queries), 0.9997 (text documents) and 0.973 (page images). Sentence-transformers' own bf16 run gives 0.998, 0.999 and 0.960.
 
-```sh
+```bash
 python convert_hf_to_gguf.py OmniEVIE-4B --outfile OmniEVIE-4B-BF16.gguf --outtype bf16
 python convert_hf_to_gguf.py OmniEVIE-4B --mmproj --outfile mmproj-OmniEVIE-4B-BF16.gguf --outtype bf16
 cmake -B build -DGGML_CUDA=ON && cmake --build build -j --target llama-mtmd-embedding
 S=$(printf '<|endoftext|>%.0s' 1 2 3 4 5 6 7 8 9 10)
-./build/bin/llama-mtmd-embedding OmniEVIE-4B-Q8_0.gguf mmproj-OmniEVIE-4B-BF16.gguf - "a text query$S" q.f32 4608
-./build/bin/llama-mtmd-embedding OmniEVIE-4B-Q8_0.gguf mmproj-OmniEVIE-4B-BF16.gguf page.png $'<|im_start|>user\n<__media__><|im_end|><|endoftext|>' d.f32 4608
+./build/bin/llama-mtmd-embedding OmniEVIE-4B-BF16.gguf mmproj-OmniEVIE-4B-BF16.gguf - "a text query$S" q.f32 4608
+./build/bin/llama-mtmd-embedding OmniEVIE-4B-BF16.gguf mmproj-OmniEVIE-4B-BF16.gguf page.png $'<|im_start|>user\n<__media__><|im_end|><|endoftext|>' d.f32 4608
 ```
 
 Prompts follow the model's `chat_template.jinja`, with `<__media__>` in place of `<|vision_start|><|image_pad|><|vision_end|>`. MAX_TOKENS must cover the whole sequence; a full page is about 3,700 tokens.
