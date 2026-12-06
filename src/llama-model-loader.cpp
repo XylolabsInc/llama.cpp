@@ -1565,6 +1565,11 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
             }
             scale_name += ".scale";
             if (!created.count(scale_name)) {
+                if (t->type == GGML_TYPE_F8_E4M3 && !get_tensor_meta(scale_name.c_str()) &&
+                        (!files.empty() || gguf_find_tensor(metadata, scale_name.c_str()) == -1)) {
+                    // Legacy unscaled F8_E4M3 tensors use an implicit scale of 1.0.
+                    continue;
+                }
                 throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing or not used by this architecture; re-convert the model",
                     ggml_get_name(t), ggml_type_name(t->type), scale_name.c_str()));
             }
