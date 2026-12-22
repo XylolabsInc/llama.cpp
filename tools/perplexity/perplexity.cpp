@@ -227,7 +227,7 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
             p_log_base_max = p_log_base;
             imax_base = i;
         }
-        if (p_log_base > -16.f) {
+        if (p_log_base > -16.f && base_log_prob[i] > 0) { // code 0 is the clip floor, which can round to just above -16
             const float p_base = expf(p_log_base);
             sum += p_base * (p_log_base - logits[i] + max_logit);
         }
