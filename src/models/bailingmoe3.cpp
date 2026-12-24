@@ -1,7 +1,59 @@
 #include "models.h"
+#include "bailingmoe3-mrope.h"
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <array>
+
+class llm_graph_input_bailingmoe3_mrope : public llm_graph_input_i {
+public:
+    llm_graph_input_bailingmoe3_mrope(const std::array<int, GGML_MROPE_SECTIONS> & sections, float freq_base) : sections(sections), freq_base(freq_base) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+
+        const int n = (int) factors->ne[0];
+        std::vector<float> data(n);
+        for (int i = 0; i < n; ++i) {
+            data[i] = bailingmoe3_mrope_factor(i, sections, freq_base, n);
+        }
+        ggml_backend_tensor_set(factors, data.data(), 0, n*sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.cparams.rope_freq_base == freq_base;
+    }
+
+    ggml_tensor * factors = nullptr; // F32 [n_rot/2]
+
+    const std::array<int, GGML_MROPE_SECTIONS> sections;
+    const float freq_base;
+};
+
+// nullptr for the text-only models, which have no sections
+static ggml_tensor * bailingmoe3_build_mrope_factors(ggml_context * ctx, llm_graph_result * res, const llama_hparams & hparams, float freq_base) {
+    if (!hparams.use_mrope()) {
+        return nullptr;
+    }
+    const auto & sec = hparams.rope_sections;
+    GGML_ASSERT(sec[1] == sec[2] && sec[3] == 0 && 2*(sec[0] + sec[1] + sec[2]) == (int) hparams.n_rot());
+
+    auto inp = std::make_unique<llm_graph_input_bailingmoe3_mrope>(sec, freq_base);
+    inp->factors = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_rot()/2);
+    ggml_set_input(inp->factors);
+    ggml_tensor * factors = inp->factors;
+    res->add_input(std::move(inp));
+    return factors;
+}
+
+static ggml_tensor * bailingmoe3_build_mrope(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * pos, ggml_tensor * factors,
+        const llama_hparams & hparams, const llama_rope_params & rp) {
+    GGML_ASSERT(!rp.factors);
+    int sections[GGML_MROPE_SECTIONS];
+    std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), sections);
+    return ggml_rope_multi(ctx, bailingmoe3_mrope_slots(ctx, cur, hparams.rope_sections), pos, factors, rp.n_rot, sections, rp.type,
+            rp.n_ctx_orig, rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+}
 
 void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      hparams.f_norm_rms_eps);
@@ -204,6 +256,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
     auto * inp_attn = inp->get_attn();
 
     ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * mrope_factors = bailingmoe3_build_mrope_factors(ctx0, res, hparams, freq_base);
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const int64_t n_head = hparams.n_head();
@@ -304,8 +357,8 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
                     ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
                     ggml_row_size(kv_all->type, kv_lora_rank));
 
-            q_pe = build_rope(q_pe, inp_pos, il);
-            k_pe = build_rope(k_pe, inp_pos, il);
+            q_pe = mrope_factors ? bailingmoe3_build_mrope(ctx0, q_pe, inp_pos, mrope_factors, hparams, model.get_rope_params(cparams, il)) : build_rope(q_pe, inp_pos, il);
+            k_pe = mrope_factors ? bailingmoe3_build_mrope(ctx0, k_pe, inp_pos, mrope_factors, hparams, model.get_rope_params(cparams, il)) : build_rope(k_pe, inp_pos, il);
             kv = build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
 
             q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
@@ -423,6 +476,7 @@ llama_model_bailingmoe3::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->add_input(std::move(inp));
 
     ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * mrope_factors = bailingmoe3_build_mrope_factors(ctx0, res, hparams, freq_base);
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     auto * inp_attn = build_attn_inp_k();
 
@@ -457,8 +511,8 @@ llama_model_bailingmoe3::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
             ggml_row_size(kv_all->type, kv_lora_rank));
 
-    q_pe = build_rope(q_pe, inp_pos, il);
-    k_pe = build_rope(k_pe, inp_pos, il);
+    q_pe = mrope_factors ? bailingmoe3_build_mrope(ctx0, q_pe, inp_pos, mrope_factors, hparams, model.get_rope_params(cparams, il)) : build_rope(q_pe, inp_pos, il);
+    k_pe = mrope_factors ? bailingmoe3_build_mrope(ctx0, k_pe, inp_pos, mrope_factors, hparams, model.get_rope_params(cparams, il)) : build_rope(k_pe, inp_pos, il);
     kv = build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
 
     q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);

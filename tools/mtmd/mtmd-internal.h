@@ -26,3 +26,6 @@ struct mtmd_image_preprocessor;
 mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_image_preprocessor * preproc,
                                          int32_t src_width, int32_t src_height,
                                          int32_t src_n_frames, float src_fps);
+
+// an image chunk of nx * ny tokens with the positions of Ling 3 VL, free it with mtmd_input_chunk_free()
+mtmd_input_chunk * mtmd_test_create_ling3vl_image(uint32_t nx, uint32_t ny);

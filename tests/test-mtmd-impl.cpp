@@ -1186,6 +1186,92 @@ MAKE_TEST(test_qwen3a_tokens_for_frames) {
 }
 
 //
+// decoder positions
+//
+
+// all position ids of an image against the original code, the table comes from tests/gen-ling3vl-positions.py
+MAKE_TEST(test_ling3vl_decoder_pos) {
+    using pos3 = std::array<llama_pos, 3>; // t, h, w
+
+    struct pos_case {
+        uint32_t nx, ny;  // image size in tokens
+        llama_pos pos_0;  // position of the image
+        pos3 first, last; // first and last token of the image
+        llama_pos next;   // the word behind the image
+        uint64_t hash;    // FNV-1a over t, h, w of all tokens
+    };
+    const std::vector<pos_case> cases = {
+        {  1,  1,    0, {0, 0, 0}, {0, 0, 0},    1, 0xd94d12186c0f2fb7ull },
+        {  1,  1,    4, {4, 4, 4}, {4, 4, 4},    5, 0xb6b4ba18587abae3ull },
+        {  1,  1, 1000, {1000, 1000, 1000}, {1000, 1000, 1000}, 1001, 0x97a9120cf629819full },
+        {  2,  1,    0, {0, 0, 0}, {0, 0, 1},    1, 0xd7e4fbfa299d6f8aull },
+        {  2,  1,    4, {4, 4, 4}, {4, 4, 5},    5, 0x3af49fb721d182c2ull },
+        {  2,  1, 1000, {1000, 1000, 1000}, {1000, 1000, 1001}, 1001, 0x6210b4643d20b3eaull },
+        {  1,  2,    0, {0, 0, 0}, {0, 1, 0},    1, 0xd7e196fa299a8e14ull },
+        {  1,  2,    4, {4, 4, 4}, {4, 5, 4},    5, 0x3af13ab721cea14cull },
+        {  1,  2, 1000, {1000, 1000, 1000}, {1000, 1001, 1000}, 1001, 0x6208cf643d162cf4ull },
+        {  2,  2,    0, {0, 0, 0}, {0, 1, 1},    1, 0x9bc0b37a48891aa7ull },
+        {  2,  2,    4, {4, 4, 4}, {4, 5, 5},    5, 0x55ce959b2a78f71full },
+        {  2,  2, 1000, {1000, 1000, 1000}, {1000, 1001, 1001}, 1001, 0xba4ed61f4d6e6657ull },
+        {  7,  7,    0, {0, -3, -3}, {0, 3, 3},    1, 0x2cc97a47abfd2e47ull },
+        {  7,  7,    4, {4, 1, 1}, {4, 7, 7},    5, 0xd8a2ed29f5834cb3ull },
+        {  7,  7, 1000, {1000, 997, 997}, {1000, 1003, 1003}, 1001, 0x5db3e8665ba48a9full },
+        {  8,  8,    0, {0, -3, -3}, {0, 4, 4},    1, 0xacbee86422c902e5ull },
+        {  8,  8,    4, {4, 1, 1}, {4, 8, 8},    5, 0xb9e84214f3f87215ull },
+        {  8,  8, 1000, {1000, 997, 997}, {1000, 1004, 1004}, 1001, 0xd46ba7a88405aa25ull },
+        { 32,  1,    0, {0, 0, -15}, {0, 0, 16},    1, 0x036831293c109685ull },
+        { 32,  1,    4, {4, 4, -11}, {4, 4, 20},    5, 0x309e9f1227dae945ull },
+        { 32,  1, 1000, {1000, 1000, 985}, {1000, 1000, 1016}, 1001, 0x42ccfe11770f2305ull },
+        {  1, 32,    0, {0, -15, 0}, {0, 16, 0},    1, 0x422cf004bdd3bf65ull },
+        {  1, 32,    4, {4, -11, 4}, {4, 20, 4},    5, 0x87dd41d87b24a365ull },
+        {  1, 32, 1000, {1000, 985, 1000}, {1000, 1016, 1000}, 1001, 0xdd1c1023aa28eee5ull },
+        { 40, 15,    0, {0, -7, -19}, {0, 7, 20},    1, 0xbf4353f8cfb965adull },
+        { 40, 15,    4, {4, -3, -15}, {4, 11, 24},    5, 0x0ee50a113510463dull },
+        { 40, 15, 1000, {1000, 993, 981}, {1000, 1007, 1020}, 1001, 0xe7048b71fb5e117dull },
+        { 19, 44,    0, {0, -21, -9}, {0, 22, 9},    1, 0xbaf1f9b10eaa1dedull },
+        { 19, 44,    4, {4, -17, -5}, {4, 26, 13},    5, 0x901eaa9474f59445ull },
+        { 19, 44, 1000, {1000, 979, 991}, {1000, 1022, 1009}, 1001, 0x26e91c0c7324009dull },
+        { 20, 15,    0, {0, -7, -9}, {0, 7, 10},    1, 0xc518ba7576402b49ull },
+        { 20, 15,    4, {4, -3, -5}, {4, 11, 14},    5, 0x4025c036daba6849ull },
+        { 20, 15, 1000, {1000, 993, 991}, {1000, 1007, 1010}, 1001, 0x3ff86985c8256c39ull },
+        { 23, 11,    0, {0, -5, -11}, {0, 5, 11},    1, 0x2dfb00fa2471fdd9ull },
+        { 23, 11,    4, {4, -1, -7}, {4, 9, 15},    5, 0xfa14f173dfaa547dull },
+        { 23, 11, 1000, {1000, 995, 989}, {1000, 1005, 1011}, 1001, 0xdf8a8c7cd2a6ce11ull },
+        { 75, 53,    0, {0, -26, -37}, {0, 26, 37},    1, 0x2eb1c6f785c3aa3full },
+        { 75, 53,    4, {4, -22, -33}, {4, 30, 41},    5, 0x9baf64f23681f0a3ull },
+        { 75, 53, 1000, {1000, 974, 963}, {1000, 1026, 1037}, 1001, 0xcbfca01636f38497ull },
+        { 64, 64,    0, {0, -31, -31}, {0, 32, 32},    1, 0xf51f3dc2a34ee025ull },
+        { 64, 64,    4, {4, -27, -27}, {4, 36, 36},    5, 0x2ef7c08976517d25ull },
+        { 64, 64, 1000, {1000, 969, 969}, {1000, 1032, 1032}, 1001, 0xb48cdf5fe70e4225ull },
+    };
+
+    for (const auto & c : cases) {
+        const std::string name = std::to_string(c.nx) + "x" + std::to_string(c.ny) + " at " + std::to_string(c.pos_0);
+
+        mtmd_input_chunk * chunk = mtmd_test_create_ling3vl_image(c.nx, c.ny);
+        const mtmd_image_tokens * image = mtmd_input_chunk_get_tokens_image(chunk);
+        const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
+        t.assert_equal(name + " tokens", (size_t) c.nx*c.ny, n);
+
+        uint64_t hash = 14695981039346656037ull;
+        for (size_t i = 0; i < n; ++i) {
+            const mtmd_decoder_pos p = mtmd_image_tokens_get_decoder_pos(image, c.pos_0, i);
+            for (uint32_t v : { p.t, p.y, p.x }) {
+                hash = (hash ^ v)*1099511628211ull;
+            }
+            if (i == 0 || i == n - 1) {
+                const pos3 & expected = i == 0 ? c.first : c.last;
+                t.assert_true(name + (i == 0 ? " first token" : " last token"),
+                    (llama_pos) p.t == expected[0] && (llama_pos) p.y == expected[1] && (llama_pos) p.x == expected[2]);
+            }
+        }
+        t.assert_true(name + " all tokens", hash == c.hash);
+        t.assert_equal(name + " next word", c.next, c.pos_0 + mtmd_input_chunk_get_n_pos(chunk));
+        mtmd_input_chunk_free(chunk);
+    }
+}
+
+//
 // main
 //
 
