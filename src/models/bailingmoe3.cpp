@@ -1,7 +1,12 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
+#include "llama-memory-hybrid-idx.h"
 
 #include <algorithm>
+
+// where the RoPE of the indexer keys goes: on the pooled key, at the position of its first member (as qwen4exp),
+// or on the key of each token before pooling (as DSA without pools)
+static constexpr bool BAILINGMOE3_INDEXER_ROPE_POOLED = true;
 
 void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      hparams.f_norm_rms_eps);
@@ -35,6 +40,18 @@ void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
 
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
+    }
+
+    // DSA indexer with k-pool compression on the full-attention layers (Ling 3.3), absent in Ling 3.0 to 3.2
+    if (ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL, hparams.indexer_kpool, false) && hparams.indexer_kpool > 0) {
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,        hparams.indexer_n_head);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,             hparams.indexer_top_k);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
+        ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,             hparams.f_norm_eps, false);
+        GGML_ASSERT(hparams.indexer_kpool > 1 && hparams.indexer_top_k % hparams.indexer_kpool == 0);
+        GGML_ASSERT(hparams.n_lora_q > 0 && "the indexer query reads the compressed query");
+        std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 1);
     }
 
     switch (hparams.n_layer()) {
@@ -100,6 +117,24 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
             layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V_B, "weight", il), { kv_lora_rank, v_head_dim, n_head }, trunk_flags);
             layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", il), { n_embd, n_head }, trunk_flags);
             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), { n_head * v_head_dim, n_embd }, trunk_flags);
+
+            if (hparams.indexer_kpool > 0) {
+                const int64_t n_idx_head = hparams.indexer_n_head;
+                const int64_t idx_dim    = hparams.indexer_head_size;
+
+                layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", il), { idx_dim }, trunk_flags);
+                layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   il), { idx_dim }, trunk_flags | TENSOR_NOT_REQUIRED);
+                layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", il), { n_embd, n_idx_head }, trunk_flags);
+                layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", il), { n_embd, idx_dim }, trunk_flags);
+                layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", il), { q_lora_rank, n_idx_head * idx_dim }, trunk_flags);
+
+                // weighted pooling: one gate per channel or one for the whole key; mean pooling without them
+                const std::string gate_name = tn(LLM_TENSOR_INDEXER_KPOOL_GATE, "weight", il);
+                const ggml_tensor * gate_meta = ml.get_tensor_meta(gate_name.c_str());
+                const int64_t gate_dim = gate_meta ? gate_meta->ne[1] : idx_dim;
+                layer.indexer_kpool_gate = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_GATE, "weight", il), { n_embd, gate_dim }, trunk_flags | TENSOR_NOT_REQUIRED);
+                layer.indexer_kpool_ape  = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_APE,  "weight", il), { idx_dim, hparams.indexer_kpool }, trunk_flags | TENSOR_NOT_REQUIRED);
+            }
         }
 
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", il), { n_embd }, trunk_flags);
@@ -162,7 +197,38 @@ llama_memory_i * llama_model_bailingmoe3::create_memory(const llama_memory_param
         return create_memory_attn(params, cparams, layers);
     }
 
-    return llama_model_base::create_memory(params, cparams);
+    if (hparams.indexer_kpool == 0) {
+        return llama_model_base::create_memory(params, cparams);
+    }
+
+    llama_memory_hybrid_idx::layer_filter_cb filter_attn = [&](uint32_t il) {
+        return il < hparams.n_layer() && !hparams.is_recr(il);
+    };
+    llama_memory_hybrid_idx::layer_filter_cb filter_idx  = filter_attn;
+    llama_memory_hybrid_idx::layer_filter_cb filter_recr = [&](uint32_t il) {
+        return il < hparams.n_layer() && hparams.is_recr(il);
+    };
+
+    return new llama_memory_hybrid_idx(
+        /* model             */ *this,
+        /* no_alloc          */ params.no_alloc,
+        /* attn_type_k       */ params.type_k,
+        /* attn_type_v       */ params.type_v,
+        /* attn_v_trans      */ !cparams.flash_attn,
+        /* attn_kv_size      */ cparams.n_ctx_seq,
+        /* attn_n_swa        */ hparams.n_swa,
+        /* attn_swa_type     */ hparams.swa_type,
+        /* recurrent_type_r  */ GGML_TYPE_F32,
+        /* recurrent_type_s  */ GGML_TYPE_F32,
+        /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+        /* n_seq_max         */ cparams.n_seq_max,
+        /* n_rs_seq          */ cparams.n_rs_seq,
+        /* rs_replay         */ cparams.rs_replay,
+        /* offload           */ cparams.offload_kqv,
+        /* unified           */ cparams.kv_unified,
+        /* filter_attn       */ std::move(filter_attn),
+        /* filter_recr       */ std::move(filter_recr),
+        /* filter_idx        */ std::move(filter_idx));
 }
 
 std::unique_ptr<llm_graph_context> llama_model_bailingmoe3::build_arch_graph(const llm_graph_params & params) const {
@@ -207,13 +273,21 @@ ggml_tensor * llama_model_bailingmoe3::graph::build_causal_conv1d(
 }
 
 llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
-    llm_build_delta_net_base(params) {
+    llama_model_glm5_next::graph(params, no_build{}) {
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
     cb(inpL, "model.input_embed", -1);
 
     auto * inp = build_inp_mem_hybrid_k();
     auto * inp_rs = inp->get_recr();
     auto * inp_attn = inp->get_attn();
+
+    // set only for models with an indexer
+    const llama_memory_hybrid_idx_context * mctx_hyb = nullptr;
+    llama_model_glm5_next::llm_graph_input_kpool * inp_kpool = nullptr;
+    if (hparams.indexer_kpool > 0) {
+        mctx_hyb  = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+        inp_kpool = build_inp_kpool(mctx_hyb, BAILINGMOE3_INDEXER_ROPE_POOLED);
+    }
 
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
@@ -290,11 +364,13 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
         } else {
             ggml_tensor * attn_input = cur;
             ggml_tensor * q_all;
+            ggml_tensor * q_cmpr = nullptr;
             if (layer.wq_a) {
                 q_all = build_lora_mm(layer.wq_a, cur);
                 cb(q_all, "q_a", il);
                 q_all = build_norm(q_all, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
                 cb(q_all, "q_a_norm", il);
+                q_cmpr = q_all;
                 q_all = build_lora_mm(layer.wq_b, q_all);
                 cb(q_all, "q_b", il);
             } else {
@@ -328,8 +404,30 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
             kv = ggml_reshape_3d(ctx0, kv, kv_lora_rank, 1, n_tokens);
             ggml_tensor * k = ggml_concat(ctx0, kv, k_pe, 0);
 
-            cur = build_attn(inp_attn, nullptr, nullptr,
-                    q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
+            if (inp_kpool) {
+                // the cells the indexer keeps replace the kq_mask, split into the streams of the K view
+                const auto * mctx_mla = mctx_hyb->get_attn();
+                ggml_tensor * sel = build_kpool_select(attn_input, q_cmpr, layer, mctx_hyb, inp_kpool, il, inp_pos);
+
+                ggml_build_forward_expand(gf, q);
+                ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, k, inp_attn->get_k_idxs(), il));
+
+                ggml_tensor * k_all = mctx_mla->get_k(ctx0, il);
+                ggml_tensor * v_all = ggml_view_4d(ctx0, k_all, kv_lora_rank, k_all->ne[1], k_all->ne[2], k_all->ne[3],
+                        k_all->nb[1], k_all->nb[2], k_all->nb[3], 0);
+
+                const int64_t n_stream = k_all->ne[3];
+                GGML_ASSERT(sel->ne[0] == k_all->ne[2] && sel->ne[1] % n_stream == 0);
+                sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+                cb(sel, "kq_mask_dsa", il);
+
+                cur = build_attn_mha(q, k_all, v_all, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
+                        kpool_n_sel(inp_kpool), kq_scale, il);
+                cb(cur, "kqv_out", il);
+            } else {
+                cur = build_attn(inp_attn, nullptr, nullptr,
+                        q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
+            }
 
             ggml_tensor * attn_gate = build_lora_mm(layer.wqkv_gate, attn_input);
             attn_gate = ggml_sigmoid(ctx0, ggml_reshape_3d(ctx0, attn_gate, 1, n_head, n_tokens));

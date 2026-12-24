@@ -280,7 +280,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch);
+        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch, new_pool_pos);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -313,6 +313,7 @@ public:
     // n_new is never below 1, see build_inp_kpool
     ggml_tensor * new_pool_idxs = nullptr; // I32     [kpool*n_new]    members of the pools completed this ubatch
     ggml_tensor * new_pool_rep  = nullptr; // I64     [n_new]          cell to write each new pooled key into
+    ggml_tensor * new_pool_pos  = nullptr; // I32     [4*n_new]        M-RoPE position of each new pool's first member, only if the pooled keys are rotated
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -321,7 +322,7 @@ public:
     uint32_t n_kv  = 0;
 };
 
-llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool rope_pooled) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
@@ -373,6 +374,10 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
     ggml_set_input(inp->new_pool_rep);
+    if (rope_pooled) {
+        inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_new);
+        ggml_set_input(inp->new_pool_pos);
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -917,7 +922,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
 ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
-        const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il) {
+        const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il, ggml_tensor * inp_pos) {
 
     const auto * mctx_lid = mctx_hyb->get_idx();
 
@@ -929,14 +934,27 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
     ggml_tensor * iq = build_lora_mm(layer.indexer_attn_q_b, qr);
     iq = ggml_reshape_3d(ctx0, iq, n_embd_indexer, n_indexer_head, n_tokens);
+    if (inp_pos) {
+        iq = build_rope_kpool(iq, inp_pos, il);
+    }
     cb(iq, "indexer_q", il);
 
     // Per-token key and pool gate scores, cached together
     ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, cur);
     ik = build_norm(ik, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
+    if (inp_pos && !inp_kpool->new_pool_pos) {
+        // rotated per token, pooled afterwards
+        ik = build_rope_kpool(ggml_reshape_3d(ctx0, ik, n_embd_indexer, 1, n_tokens), inp_pos, il);
+        ik = ggml_reshape_2d(ctx0, ik, n_embd_indexer, n_tokens);
+    }
     cb(ik, "indexer_k", il);
 
-    ggml_tensor * ig = build_lora_mm(layer.indexer_kpool_gate, cur);
+    ggml_tensor * ig = layer.indexer_kpool_gate
+        ? build_lora_mm(layer.indexer_kpool_gate, cur)
+        : ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_indexer, n_tokens), 0.0f); // mean pooling
+    if (ig->ne[0] == 1 && n_embd_indexer > 1) {
+        ig = ggml_repeat_4d(ctx0, ig, n_embd_indexer, n_tokens, 1, 1); // one gate for all channels
+    }
     cb(ig, "indexer_gate", il);
 
     // Cache rows store key | gate | pooled
@@ -958,7 +976,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], 0);
     ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], ggml_row_size(rows->type, n_embd_indexer));
 
-    ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
+    ggml_tensor * logits = layer.indexer_kpool_ape ? ggml_add(ctx0, pg, layer.indexer_kpool_ape) : pg;
     logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, head_dim, n_new]
     // fold the pool axis into rows, soft_max maps ne[2] to CUDA gridDim.y which caps at 65535
     ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_embd_indexer*n_new));
@@ -966,6 +984,10 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
     pk = ggml_cont(ctx0, ggml_permute(ctx0, pk, 1, 0, 2, 3));
     ggml_tensor * pooled_new = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pk)); // [1, head_dim, n_new]
+    if (inp_pos && inp_kpool->new_pool_pos) {
+        pooled_new = ggml_reshape_3d(ctx0, pooled_new, n_embd_indexer, 1, n_new);
+        pooled_new = build_rope_kpool(pooled_new, inp_kpool->new_pool_pos, il);
+    }
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_embd_indexer, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
@@ -1052,6 +1074,20 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     cb(sel, "indexer_sel", il);
 
     return sel;
+}
+
+// 1D RoPE over consecutive pairs of the whole indexer head. An M-RoPE position tensor holds the temporal
+// positions first, and they are the token positions of text.
+ggml_tensor * llama_model_glm5_next::graph::build_rope_kpool(ggml_tensor * x, ggml_tensor * pos, int il) const {
+    const llama_rope_params rp = model.get_rope_params_indexer(cparams, il);
+
+    return ggml_rope_ext(ctx0, x, ggml_view_1d(ctx0, pos, x->ne[2], 0), nullptr,
+            x->ne[0], LLAMA_ROPE_TYPE_NORM, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+            rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+}
+
+int64_t llama_model_glm5_next::graph::kpool_n_sel(const llm_graph_input_kpool * inp_kpool) {
+    return inp_kpool->n_sel;
 }
 
 // Nope MLA layer with sparse attention over the indexer selection

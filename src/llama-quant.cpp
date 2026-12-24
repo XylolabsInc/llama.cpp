@@ -388,6 +388,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("indexer.proj")     == std::string::npos;
     }
 
+    // ling 3.3: the same indexer as glm5-next
+    if (arch == LLM_ARCH_BAILINGMOE3) {
+        quantize &= name.find("indexer") == std::string::npos;
+    }
+
     // glm5-next
     if (arch == LLM_ARCH_GLM5_NEXT) {
         quantize &= name.find("hc_")                     == std::string::npos;

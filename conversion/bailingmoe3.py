@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 
 from typing import Callable, Iterable, TYPE_CHECKING
@@ -13,12 +14,28 @@ from .base import ModelBase, MmprojModel, TextModel, gguf
 
 from .qwen3vl import Qwen3VLVisionModel
 
+logger = logging.getLogger("hf-to-gguf")
+
 
 @ModelBase.register("BailingMoeV3ForCausalLM")
 @ModelBase.example("inclusionAI/Ling-3.0-tiny", "inclusionAI/Ling-3.0-flash")
 class BailingMoeV3Model(TextModel):
     model_arch = gguf.MODEL_ARCH.BAILINGMOE3
     supports_mtp_export = True
+
+    # Ling 3.3: tensors of the k-pool indexer, relative to model.layers.{bid}.attention.
+    # The one place to change if a release names them differently.
+    INDEXER_TENSORS: dict[str, gguf.MODEL_TENSOR] = {
+        "indexer.wq_b":                      gguf.MODEL_TENSOR.INDEXER_ATTN_Q_B,
+        "indexer.wk":                        gguf.MODEL_TENSOR.INDEXER_ATTN_K,
+        "indexer.k_norm":                    gguf.MODEL_TENSOR.INDEXER_K_NORM,
+        "indexer.weights_proj":              gguf.MODEL_TENSOR.INDEXER_PROJ,
+        "indexer.index_kpool_compress_gate": gguf.MODEL_TENSOR.INDEXER_KPOOL_GATE,
+        "indexer.index_kpool_compress_ape":  gguf.MODEL_TENSOR.INDEXER_KPOOL_APE,
+    }
+
+    # config switches of Ling 3.3 that change the graph and are not implemented
+    UNSUPPORTED_FLAGS = ("use_nGPT", "use_latent_moe", "use_attention_residual", "value_norm", "up_proj_norm", "mtp_use_kda")
 
     _experts: list[dict[str, Tensor]] | None = None
     _main_layers: int | None = None
@@ -41,15 +58,23 @@ class BailingMoeV3Model(TextModel):
     def is_full_attention(self, bid: int) -> bool:
         n_layer = self.hparams["num_hidden_layers"]
         layer_group_size = self.hparams["layer_group_size"]
+        if isinstance(layer_group_size, list):
+            # one entry per layer: 1 is KDA, 0 is full attention
+            if len(layer_group_size) != n_layer or set(layer_group_size) - {0, 1}:
+                raise ValueError(f"unexpected layer_group_size {layer_group_size}")
+            return bid >= n_layer or layer_group_size[bid] == 0
         return bid >= n_layer or (bid + 1) % layer_group_size == 0 or bid >= n_layer // layer_group_size * layer_group_size
 
     def set_gguf_parameters(self):
-        if not self.hparams.get("no_kda_lora", False):
+        # Ling 3.3 writes use_kda_lora instead of no_kda_lora
+        if self.hparams.get("use_kda_lora", not self.hparams.get("no_kda_lora", False)):
             raise ValueError("BailingMoeV3 KDA LoRA projections are not supported")
         if not self.hparams.get("kda_safe_gate", False):
             raise ValueError("BailingMoeV3 non-safe KDA gates are not supported")
         if self.hparams.get("gated_attention_proj_granularity_type") != "head_wise":
             raise ValueError("BailingMoeV3 requires head-wise attention gates")
+        if flags := [flag for flag in self.UNSUPPORTED_FLAGS if self.hparams.get(flag)]:
+            raise ValueError(f"BailingMoeV3 flags not supported: {flags}")
 
         self.hparams["num_key_value_heads"] = 1
         super().set_gguf_parameters()
@@ -74,6 +99,18 @@ class BailingMoeV3Model(TextModel):
         self.gguf_writer.add_key_length_mla(qk_nope_head_dim + qk_rope_head_dim)
         self.gguf_writer.add_value_length_mla(self.hparams["v_head_dim"])
 
+        if (index_topk := self.hparams.get("index_topk")) is not None:
+            if self.hparams.get("index_k_norm_type", "LayerNorm") != "LayerNorm":
+                raise ValueError("BailingMoeV3 requires a LayerNorm on the indexer keys")
+            if not self.hparams.get("indexer_rope_interleave", True):
+                raise ValueError("BailingMoeV3 requires interleaved RoPE in the indexer")
+            self.gguf_writer.add_indexer_head_count(self.hparams["index_n_heads"])
+            self.gguf_writer.add_indexer_key_length(self.hparams["index_head_dim"])
+            self.gguf_writer.add_indexer_top_k(index_topk)
+            self.gguf_writer.add_indexer_kpool(self.hparams["index_compress_ratio"])
+            self.gguf_writer.add_indexer_kpool_select_tail(self.hparams.get("index_kpool_always_select_tail", True))
+            self.gguf_writer.add_layer_norm_eps(self.hparams.get("index_k_norm_eps", 1e-6))
+
         self.gguf_writer.add_expert_feed_forward_length(self.hparams["moe_intermediate_size"])
         self.gguf_writer.add_expert_shared_feed_forward_length(self.hparams["moe_shared_expert_intermediate_size"])
         self.gguf_writer.add_expert_shared_count(self.hparams.get("num_shared_experts", 1))
@@ -95,6 +132,11 @@ class BailingMoeV3Model(TextModel):
 
         if not self.no_mtp and (nextn_layers := self.hparams.get("num_nextn_predict_layers", 0)):
             self.gguf_writer.add_nextn_predict_layers(nextn_layers)
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if "indexer_compressor_" in new_name:
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def prepare_metadata(self, vocab_only: bool):
         from_dir = self.fname_out.is_dir()
@@ -141,6 +183,19 @@ class BailingMoeV3Model(TextModel):
 
         if name.endswith(".dt_bias"):
             name = name.rpartition(".dt_bias")[0] + ".dt_proj.bias"
+
+        if bid is not None and ".attention.index" in name:
+            key, _, suffix = name.partition(".attention.")[2].rpartition(".")
+            if name.partition(".attention.")[2] in self.INDEXER_TENSORS: # a parameter without .weight
+                key, suffix = name.partition(".attention.")[2], "weight"
+            if key not in self.INDEXER_TENSORS:
+                raise ValueError(f"unknown indexer tensor {name}")
+            if bid >= self.hparams["num_hidden_layers"]:
+                logger.warning(f"{name}: skipped, the draft head attends to all tokens")
+                return
+            tensor = self.INDEXER_TENSORS[key]
+            yield from super().modify_tensors(data_torch, self.format_tensor_name(tensor, bid, f".{suffix}"), bid)
+            return
 
         if name.endswith(".attention.f_proj.weight"):
             assert bid is not None
@@ -221,6 +276,58 @@ class BailingMoeV3VLModel(BailingMoeV3Model):
         # mrope_section is [t, h, w]; pad to the 4-wide sections array
         self.gguf_writer.add_rope_dimension_sections(list(mrope_section[:3]) + [0])
 
+    @staticmethod
+    def _normal_to_neox_tail(weights: Tensor, n_head: int, nope_dim: int, rope_dim: int) -> Tensor:
+        orig_shape = weights.shape
+        if len(orig_shape) == 1:
+            weights = weights.unsqueeze(1)
+        if len(weights.shape) != 2:
+            raise ValueError(f"Only 1D and 2D tensors are supported, got shape {orig_shape}")
+        head_dim = nope_dim + rope_dim
+        if weights.shape[0] != n_head * head_dim:
+            raise ValueError(f"Unexpected shape {orig_shape}, expected first dim {n_head * head_dim}")
+        if rope_dim % 2 != 0:
+            raise ValueError(f"qk_rope_head_dim must be even, got {rope_dim}")
+        if nope_dim == 0:
+            result = weights.reshape(n_head, rope_dim // 2, 2, -1).swapaxes(1, 2).reshape(weights.shape)
+        else:
+            # Split along dim=0 and cat 2D chunks along dim=0 so LoraTorchTensor works too.
+            chunks = weights.split([nope_dim, rope_dim] * n_head, dim=0)
+            reordered = [
+                chunk if idx % 2 == 0 else chunk.reshape(rope_dim // 2, 2, -1).swapaxes(0, 1).reshape(rope_dim, -1)
+                for idx, chunk in enumerate(chunks)
+            ]
+            result = torch.cat(reordered, dim=0)
+        return result if len(orig_shape) != 1 else result.squeeze(1)
+
+    def _permute_mla_rope_if_needed(self, data_torch: Tensor, name: str, bid: int | None) -> Tensor:
+        if self.hparams.get("rope_interleave", True) and bid is not None and self.is_full_attention(bid):
+            qk_rope_head_dim = self.hparams["qk_rope_head_dim"]
+            # llama.cpp M-RoPE uses NeoX ordering, so permute the trailing rope channels here
+            if name.endswith((".attention.q_proj.weight", ".attention.q_proj.bias",
+                              ".attention.q_b_proj.weight", ".attention.q_b_proj.bias")):
+                return self._normal_to_neox_tail(
+                    data_torch,
+                    self.hparams["num_attention_heads"],
+                    self.hparams["qk_nope_head_dim"],
+                    qk_rope_head_dim,
+                )
+            if name.endswith((".attention.kv_a_proj_with_mqa.weight", ".attention.kv_a_proj_with_mqa.bias")):
+                return self._normal_to_neox_tail(
+                    data_torch,
+                    1,
+                    self.hparams["kv_lora_rank"],
+                    qk_rope_head_dim,
+                )
+        return data_torch
+
+    def _repack_nvfp4(self, name: str, weight: Tensor, scale: Tensor, scale2: Tensor, input_scale: Tensor):
+        # Mirror the MLA Q/K M-RoPE permutation in modify_tensors; the NVFP4 path bypasses it.
+        bid = next((int(part) for part in name.split(".") if part.isdecimal()), None)
+        weight = self._permute_mla_rope_if_needed(weight, name, bid)
+        scale = self._permute_mla_rope_if_needed(scale, name, bid)
+        super()._repack_nvfp4(name, weight, scale, scale2, input_scale)
+
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
@@ -230,6 +337,10 @@ class BailingMoeV3VLModel(BailingMoeV3Model):
             return None
 
         return super().filter_tensors(item)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        data_torch = self._permute_mla_rope_if_needed(data_torch, name, bid)
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("BailingMoeV3VLForConditionalGeneration")

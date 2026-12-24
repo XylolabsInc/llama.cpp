@@ -2313,29 +2313,6 @@ struct llama_model_bailingmoe2 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
-struct llama_model_bailingmoe3 : public llama_model_base {
-    llama_model_bailingmoe3(const struct llama_model_params & params) : llama_model_base(params) {}
-    void load_arch_hparams(llama_model_loader & ml) override;
-    void load_arch_tensors(llama_model_loader & ml) override;
-    uint32_t graph_nodes_per_tensor() const override { return 32; }
-    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
-
-    struct graph : public llm_build_delta_net_base {
-        graph(const llm_graph_params & params);
-
-        // causal conv1d over one of Q/K/V, qkv selects which third of the conv state row is used
-        ggml_tensor * build_causal_conv1d(llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
-                                          int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
-                                          int64_t d_conv, int64_t head_dim, int64_t n_head, int64_t n_seq_tokens, int64_t n_seqs, int il);
-    };
-
-    struct graph_mtp : public llm_graph_context {
-        graph_mtp(const llm_graph_params & params);
-    };
-
-    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
-};
-
 struct llama_model_seed_oss : public llama_model_base {
     llama_model_seed_oss(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -3667,7 +3644,13 @@ struct llama_model_glm5_next : public llama_model_base {
                 ggml_tensor * comb,
                 int il) const;
 
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        // rope_pooled: the pooled keys are rotated to the position of their first member
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool rope_pooled = false);
+
+        // width of the selection of build_kpool_select, the sparse attention bound
+        static int64_t kpool_n_sel(const llm_graph_input_kpool * inp_kpool);
+
+        ggml_tensor * build_rope_kpool(ggml_tensor * x, ggml_tensor * pos, int il) const;
 
         ggml_tensor * build_kda_layer(ggml_tensor * cur, const llama_layer & layer,
                                       llm_graph_input_rs * inp_rs,
@@ -3680,7 +3663,8 @@ struct llama_model_glm5_next : public llama_model_base {
                                        int64_t d_conv, int64_t head_dim, int64_t n_head_kda, int64_t n_seq_tokens, int64_t n_seqs, int il);
 
         ggml_tensor * build_kpool_select(ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
-                                         const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il);
+                                         const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il,
+                                         ggml_tensor * inp_pos = nullptr); // rotates the queries and keys if given
 
         // attention output (cur) and the selection to carry to the next shared layer (sel)
         struct dsa_out {
@@ -3696,6 +3680,30 @@ struct llama_model_glm5_next : public llama_model_base {
 
     // the NextN / MTP draft head: one DSA block appended after the trunk
     struct graph_mtp : public graph {
+        graph_mtp(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_bailingmoe3 : public llama_model_base {
+    llama_model_bailingmoe3(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return 32; }
+    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
+
+    // the k-pool indexer is the one of glm5-next, with RoPE
+    struct graph : public llama_model_glm5_next::graph {
+        graph(const llm_graph_params & params);
+
+        // causal conv1d over one of Q/K/V, qkv selects which third of the conv state row is used
+        ggml_tensor * build_causal_conv1d(llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
+                                          int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
+                                          int64_t d_conv, int64_t head_dim, int64_t n_head, int64_t n_seq_tokens, int64_t n_seqs, int il);
+    };
+
+    struct graph_mtp : public llm_graph_context {
         graph_mtp(const llm_graph_params & params);
     };
 
