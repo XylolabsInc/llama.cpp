@@ -1,0 +1,42 @@
+#pragma once
+
+#include "ggml.h"
+
+#include <array>
+#include <cmath>
+
+// M-RoPE of the VL models: the original code turns the first h + w rope pairs alternately with the height and the width
+// position and the last t pairs with the temporal one, and pair i keeps frequency i. ggml has contiguous sections
+// [t, h, w], so the pairs are moved into those sections and every slot gets the frequency of the pair it holds.
+// Text has t = h = w and comes out the same either way.
+static inline int bailingmoe3_mrope_pair(int slot, const std::array<int, GGML_MROPE_SECTIONS> & sections) {
+    const int t = sections[0];
+    const int h = sections[1];
+    const int w = sections[2];
+
+    return slot < t ? h + w + slot : slot < t + h ? 2*(slot - t) : 2*(slot - t - h) + 1;
+}
+
+// what ggml divides the frequency of a slot by, n is the number of pairs
+static inline float bailingmoe3_mrope_factor(int slot, const std::array<int, GGML_MROPE_SECTIONS> & sections, float freq_base, int n) {
+    return std::pow(freq_base, (float) (bailingmoe3_mrope_pair(slot, sections) - slot)/n);
+}
+
+// x: [n_rot, n_head, n_tokens], both halves in pair order -> both halves in slot order
+static inline ggml_tensor * bailingmoe3_mrope_slots(ggml_context * ctx, ggml_tensor * x, const std::array<int, GGML_MROPE_SECTIONS> & sections) {
+    const int64_t n_t  = sections[0];
+    const int64_t n_hw = sections[1] + sections[2];
+    const int64_t half = x->ne[0]/2;
+    const size_t  ts   = ggml_element_size(x);
+
+    ggml_tensor * res = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        ggml_tensor * t  = ggml_view_3d(ctx, x, n_t,  x->ne[1], x->ne[2], x->nb[1], x->nb[2], (i*half + n_hw)*ts);
+        ggml_tensor * hw = ggml_view_3d(ctx, x, n_hw, x->ne[1], x->ne[2], x->nb[1], x->nb[2], i*half*ts);
+        hw = ggml_reshape_4d(ctx, ggml_cont(ctx, hw), 2, n_hw/2, x->ne[1], x->ne[2]);
+        hw = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, hw, 1, 0, 2, 3)), n_hw, x->ne[1], x->ne[2]);
+        ggml_tensor * cur = ggml_concat(ctx, ggml_cont(ctx, t), hw, 0);
+        res = res ? ggml_concat(ctx, res, cur, 0) : cur;
+    }
+    return res;
+}
