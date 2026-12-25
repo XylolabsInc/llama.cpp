@@ -1153,7 +1153,6 @@ struct mtmd_context {
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
             case PROJECTOR_TYPE_QWEN25VL:
-            case PROJECTOR_TYPE_LING3VL:
             case PROJECTOR_TYPE_MIMOVL:
             case PROJECTOR_TYPE_MAGEVL:
                 {
@@ -1161,6 +1160,12 @@ struct mtmd_context {
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
+                } break;
+            case PROJECTOR_TYPE_LING3VL:
+                {
+                    img_beg = "<|vision_start|>";
+                    img_end = "<|vision_end|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_ling3vl>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_MINIMAX_M3:
                 {
@@ -1937,9 +1942,14 @@ struct mtmd_tokenizer {
 
         auto merged_bitmaps = mtmd_group_mergeable_bitmaps(parts, n_merge_frames);
 
+        const bool ling = ctx->ctx_v && ctx->proj_type_v() == PROJECTOR_TYPE_LING3VL;
+        bool after_ling_image = false;
         size_t i_bm = 0;
         for (const auto & p : parts) {
             if (p.bitmap != nullptr) {
+                if (after_ling_image) {
+                    add_text("\n", false);
+                }
                 if (i_bm >= merged_bitmaps.size()) {
                     LOG_ERR("%s: error: number of bitmaps (%zu) does not match number of markers (%zu)\n",
                             __func__, merged_bitmaps.size(), parts.size() - 1);
@@ -1950,9 +1960,14 @@ struct mtmd_tokenizer {
                 if (res != 0) {
                     return res;
                 }
-            } else {
-                add_text(p.text, p.parse_special);
+                after_ling_image = ling && !bmps[0]->is_audio && !bmps[0]->is_voice && !bmps[0]->is_video;
+            } else if (!after_ling_image || !p.text.empty()) {
+                add_text(after_ling_image ? "\n" + p.text : p.text, p.parse_special);
+                after_ling_image = false;
             }
+        }
+        if (after_ling_image) {
+            add_text("\n", false);
         }
 
         if (vocab != nullptr) {
@@ -2088,7 +2103,8 @@ struct mtmd_tokenizer {
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
+                const bool video_frame = bmp->is_video_frame() || (bmp->is_video && ctx->proj_type_v() == PROJECTOR_TYPE_LING3VL);
+                mtmd_image_preproc_out tmp_preproc_out = video_frame
                     ? ctx->image_preproc->preprocess_video_frame(img_u8)
                     : ctx->image_preproc->preprocess(img_u8);
 
