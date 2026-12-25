@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -20,6 +21,18 @@ static inline int bailingmoe3_mrope_pair(int slot, const std::array<int, GGML_MR
 // what ggml divides the frequency of a slot by, n is the number of pairs
 static inline float bailingmoe3_mrope_factor(int slot, const std::array<int, GGML_MROPE_SECTIONS> & sections, float freq_base, int n) {
     return std::pow(freq_base, (float) (bailingmoe3_mrope_pair(slot, sections) - slot)/n);
+}
+
+// YaRN's correction dimensions and ramp use the original pair index.
+static inline float bailingmoe3_mrope_yarn_scale(int pair, int n, int n_ctx_orig, float freq_base,
+        float freq_scale, float ext_factor, float beta_fast, float beta_slow) {
+    const auto corr_dim = [=](float beta) {
+        return n * std::log(n_ctx_orig / (beta * 6.28318530718f)) / std::log(freq_base);
+    };
+    const float low  = std::max(0.0f, std::floor(corr_dim(beta_fast)));
+    const float high = std::min(float(2*n - 1), std::ceil(corr_dim(beta_slow)));
+    const float mix = ext_factor * (1.0f - std::clamp((pair - low)/std::max(0.001f, high - low), 0.0f, 1.0f));
+    return freq_scale * (1.0f - mix) + mix;
 }
 
 // x: [n_rot, n_head, n_tokens], both halves in pair order -> both halves in slot order

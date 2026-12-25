@@ -402,7 +402,10 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        // Ling CSA writes its cache keys without attention rotation.
+        const bool ling_csa = model.arch == LLM_ARCH_BAILINGMOE3 && hparams.indexer_kpool > 0;
         bool attn_rot_k =
+            !ling_csa &&
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
             ggml_is_quantized(type_k) &&
@@ -414,6 +417,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         const bool attn_rot_v =
+            !ling_csa &&
             !attn_rot_disable &&
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
