@@ -1345,10 +1345,9 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         mem(llama_get_memory(ctx)),
         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
         n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()) {
-    const auto * model = llama_get_model(ctx);
-    if (model->hparams.n_layer() > 0) {
-        embd_dev = model->dev_layer(0);
-    }
+    // keep embd_dev unset: embeddings go through host memory
+    // with the embeddings on the device, the graph of a batch of embeddings frees the copy of the token embeddings at
+    // once, and the graph of the text after it reuses that memory plan although it reads the copy until the end of layer 0
     clear();
 }
 
