@@ -249,6 +249,7 @@ struct server_task {
         std::vector<int32_t> attn_scope;
     };
     decision decision;
+    std::shared_ptr<const struct lingdt_request> lingdt;
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
@@ -600,6 +601,7 @@ struct server_task_result_rerank : server_task_result {
 };
 
 struct server_task_result_decision : server_task_result {
+    json lingdt;
     std::vector<float> scores; // one raw model output per option
 
     int32_t n_tokens;

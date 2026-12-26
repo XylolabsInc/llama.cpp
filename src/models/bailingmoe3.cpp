@@ -55,6 +55,34 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
+    std::string decision_type;
+    lingdt = ml.get_key("bailingmoe3.decision.type", decision_type, false) && decision_type == "antdigital-lingdt";
+    if (lingdt) {
+        uint32_t version = 0;
+        uint32_t dim = 0;
+        float temperature = 0.0f;
+        ml.get_key("bailingmoe3.lingdt.version", version);
+        ml.get_key("bailingmoe3.lingdt.head_dim", dim);
+        ml.get_key("bailingmoe3.lingdt.temperature", temperature);
+        if (version != 1 || n_embd != 1536 || dim != 256 || temperature != 1.0f) {
+            throw std::runtime_error("unsupported LingDT head version or dimensions");
+        }
+        const auto load = [&](llm_tensor name, int64_t input, int64_t out) {
+            const auto check = [](const ggml_tensor * tensor) {
+                if (tensor->type != GGML_TYPE_F32) {
+                    throw std::runtime_error("LingDT task head tensors must be F32");
+                }
+            };
+            check(create_tensor(tn(name, "weight"), {input, out}, 0));
+            check(create_tensor(tn(name, "bias"), {out}, 0));
+        };
+        load(LLM_TENSOR_DECISION_KEY, n_embd, dim);
+        load(LLM_TENSOR_DECISION_QUERY, n_embd, dim);
+        load(LLM_TENSOR_DECISION_SPAN_QUERY, n_embd, dim);
+        load(LLM_TENSOR_DECISION_SPAN_CONTENT, n_embd, dim);
+        load(LLM_TENSOR_DECISION_SPAN_OUT, dim, 3);
+    }
+
     const int64_t head_dim = hparams.n_embd_head_kda;
     const int64_t d_inner = head_dim * n_head;
     const int64_t d_conv = hparams.ssm_d_conv;
@@ -113,6 +141,28 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
             layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il), { n_embd, hparams.n_ff_exp(), n_expert }, trunk_flags);
             layer.ffn_up_exps = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", il), { n_embd, hparams.n_ff_exp(), n_expert }, trunk_flags);
             layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { hparams.n_ff_exp(), n_embd, n_expert }, trunk_flags);
+            if (lingdt) {
+                const auto ids = tn(LLM_TENSOR_LINGDT_EXPERT_IDS, nullptr, il);
+                const auto up = tn(LLM_TENSOR_LINGDT_EXPERT_UP, "weight", il);
+                if (const auto * meta = ml.get_tensor_meta(up.str().c_str())) {
+                    const int64_t count = meta->ne[2];
+                    if (count < 2 || count > n_expert + 1) {
+                        throw std::runtime_error("invalid number of LingDT high-precision experts");
+                    }
+                    layer.lingdt_expert_ids = create_tensor(ids, {1, n_expert}, trunk_flags);
+                    layer.lingdt_expert_up = create_tensor(up, {n_embd, hparams.n_ff_exp(), count}, trunk_flags);
+                    layer.lingdt_expert_gate = create_tensor(tn(LLM_TENSOR_LINGDT_EXPERT_GATE, "weight", il),
+                            {n_embd, hparams.n_ff_exp(), count}, trunk_flags);
+                    layer.lingdt_expert_down = create_tensor(tn(LLM_TENSOR_LINGDT_EXPERT_DOWN, "weight", il),
+                            {hparams.n_ff_exp(), n_embd, count}, trunk_flags);
+                    if (layer.lingdt_expert_ids->type != GGML_TYPE_F32 ||
+                        layer.lingdt_expert_up->type != GGML_TYPE_Q6_K ||
+                        layer.lingdt_expert_gate->type != GGML_TYPE_Q6_K ||
+                        layer.lingdt_expert_down->type != GGML_TYPE_Q6_K) {
+                        throw std::runtime_error("invalid LingDT high-precision expert types");
+                    }
+                }
+            }
             layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", il), { n_embd, hparams.n_ff_shexp }, trunk_flags);
             layer.ffn_up_shexp = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP, "weight", il), { n_embd, hparams.n_ff_shexp }, trunk_flags);
             layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", il), { hparams.n_ff_shexp, n_embd }, trunk_flags);
@@ -378,6 +428,10 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    if (static_cast<const llama_model_bailingmoe3 &>(model).lingdt && cparams.embeddings) {
+        return;
+    }
 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);

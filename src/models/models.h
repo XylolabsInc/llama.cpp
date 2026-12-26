@@ -2259,6 +2259,8 @@ struct llama_model_bailingmoe2 : public llama_model_base {
 };
 
 struct llama_model_bailingmoe3 : public llama_model_base {
+    bool lingdt = false;
+
     llama_model_bailingmoe3(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

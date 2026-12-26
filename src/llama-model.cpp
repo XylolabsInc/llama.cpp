@@ -2191,6 +2191,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    for (const auto & layer : layers) {
+        if (layer.lingdt_expert_ids == nullptr) {
+            continue;
+        }
+        std::vector<float> ids(layer.lingdt_expert_ids->ne[1]);
+        ggml_backend_tensor_get(layer.lingdt_expert_ids, ids.data(), 0, ids.size() * sizeof(float));
+        const int64_t sentinel = layer.lingdt_expert_up->ne[2] - 1;
+        std::vector<int> counts(sentinel, 0);
+        for (const float id : ids) {
+            if (!std::isfinite(id) || id < 0.0f || id > sentinel || std::floor(id) != id) {
+                throw std::runtime_error("invalid LingDT expert mapping");
+            }
+            if (id < sentinel) {
+                ++counts[static_cast<size_t>(id)];
+            }
+        }
+        if (std::any_of(counts.begin(), counts.end(), [](int count) { return count != 1; })) {
+            throw std::runtime_error("invalid LingDT expert mapping cardinality");
+        }
+    }
+
     load_tensors_hadamard();
 
     return true;
@@ -3744,6 +3765,11 @@ void llama_model_free(llama_model * model) {
 
 int32_t llama_model_n_ctx_train(const llama_model * model) {
     return model->hparams.n_ctx_train;
+}
+
+const ggml_tensor * llama_model_lingdt_tensor(const llama_model * model, const char * name) {
+    return model->arch == LLM_ARCH_BAILINGMOE3 && strncmp(name, "decision.", 9) == 0
+        ? model->get_tensor(name) : nullptr;
 }
 
 int32_t llama_model_n_embd(const llama_model * model) {

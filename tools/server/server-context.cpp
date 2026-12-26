@@ -5,6 +5,7 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
+#include "server-lingdt.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -1077,6 +1078,7 @@ public:
     }
 
     server_decision_context decision;
+    std::unique_ptr<lingdt_head> lingdt;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -1367,7 +1369,12 @@ private:
         }
 
         try {
-            decision.init(model_tgt);
+            lingdt = lingdt_head::supports(model_tgt) ? std::make_unique<lingdt_head>(model_tgt) : nullptr;
+            if (lingdt) {
+                decision = server_decision_context();
+            } else {
+                decision.init(model_tgt);
+            }
             decision.n_spans_max = llama_n_spans_max(ctx_tgt);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
@@ -2528,7 +2535,20 @@ private:
 
         const auto & decision = slot.task->decision;
 
-        if (decision.pooled) {
+        if (slot.task->lingdt) {
+            try {
+                const auto & request = *slot.task->lingdt;
+                std::vector<const float *> h;
+                for (int32_t pos : request.positions) {
+                    const int32_t row = i_batch - (slot.task->n_tokens() - 1 - pos);
+                    h.push_back(row >= 0 ? llama_get_embeddings_ith(slot.ctx_tgt, row) : nullptr);
+                }
+                res->lingdt = json::parse(lingdt->predict(request, h).dump());
+            } catch (const std::exception & e) {
+                send_error(slot, e.what(), ERROR_TYPE_SERVER);
+                return;
+            }
+        } else if (decision.pooled) {
             const float * embd = llama_get_embeddings_seq(slot.ctx_tgt, slot.id);
             if (embd == nullptr) {
                 send_error(slot, "failed to get the class scores", ERROR_TYPE_SERVER);
@@ -3034,6 +3054,10 @@ private:
             case SERVER_TASK_TYPE_TTS:
             case SERVER_TASK_TYPE_DECISION:
                 {
+                    if (task.need_sampling() && lingdt) {
+                        send_error(task, "Use /v1/lingdt for this decision model", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
                     if (task.need_sampling() && !decision.can_generate()) {
                         send_error(task, "This model is a decision model without text generation, use /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
                         break;
@@ -6535,6 +6559,51 @@ void server_routes::init_routes() {
         SRV_DBG("%s\n", "Request converted: OpenAI Speech -> TTS");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         return handle_tts_impl(req, std::move(body));
+    };
+
+    this->post_lingdt = [this](const server_http_req & req) {
+        auto res = create_response();
+        if (!ctx_server.lingdt || !params.embedding || meta->pooling_type != LLAMA_POOLING_TYPE_NONE) {
+            res->error(format_error_response("LingDT needs a Fast-1.1 GGUF, --embeddings and --pooling none",
+                                             ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        std::shared_ptr<lingdt_request> input;
+        try {
+            input = std::make_shared<lingdt_request>(lingdt_parse(ctx_server.vocab, nlohmann::ordered_json::parse(req.body)));
+            if (input->tokens.size() > static_cast<size_t>(std::min(params.n_batch, params.n_ubatch))) {
+                throw std::invalid_argument("LingDT prompt exceeds the batch or microbatch size");
+            }
+        } catch (const std::exception & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        auto & rd = res->rd;
+        server_task task(SERVER_TASK_TYPE_DECISION);
+        task.id = rd.get_new_id();
+        task.tokens = server_tokens(input->tokens, false);
+        task.decision.markers = input->positions;
+        task.decision.no_batching = true;
+        task.params.cache_prompt = false;
+        task.lingdt = std::move(input);
+        rd.post_task(std::move(task));
+
+        auto all = rd.wait_for_all(req.should_stop);
+        if (all.is_terminated) {
+            return res;
+        }
+        if (all.error) {
+            res->error(all.error->to_json());
+            return res;
+        }
+        auto * result = dynamic_cast<server_task_result_decision *>(all.results.at(0).get());
+        if (!result) {
+            res->error(format_error_response("could not read LingDT result", ERROR_TYPE_SERVER));
+            return res;
+        }
+        res->ok(result->lingdt);
+        return res;
     };
 
     this->post_systemone = [this](const server_http_req & req) {

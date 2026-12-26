@@ -15,6 +15,8 @@ add_library(${TARGET} STATIC
     server-common.h
     server-decision.cpp
     server-decision.h
+    server-lingdt.cpp
+    server-lingdt.h
     server-context.cpp
     server-context.h
     server-realtime.cpp
@@ -78,3 +80,10 @@ install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+add_executable(llama-lingdt lingdt-cli.cpp)
+target_link_libraries(llama-lingdt PRIVATE server-context)
+target_compile_features(llama-lingdt PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-lingdt RUNTIME)
+endif()

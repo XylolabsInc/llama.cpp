@@ -2629,6 +2629,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
+    // LingDT adds a compact high-precision projection for experts with little calibration
+    // data. Their low-precision rows are zero. The final high row is zero for all other routes.
+    const llama_layer * high = arch == LLM_ARCH_BAILINGMOE3 && il >= 0 &&
+            static_cast<size_t>(il) < model.layers.size() && model.layers[il].lingdt_expert_ids
+            ? &model.layers[il] : nullptr;
+    ggml_tensor * high_ids = nullptr;
+    if (high) {
+        auto * flat_ids = ggml_reshape_1d(ctx0, ggml_cont(ctx0, selected_experts), n_expert_used * n_tokens);
+        auto * mapped = ggml_get_rows(ctx0, high->lingdt_expert_ids, flat_ids);
+        high_ids = ggml_cast(ctx0, ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens), GGML_TYPE_I32);
+    }
+
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
@@ -2652,6 +2664,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         } else {
             // separate gate and up path
             up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+            if (high) {
+                up = ggml_add(ctx0, up, ggml_mul_mat_id(ctx0, high->lingdt_expert_up, cur, high_ids));
+            }
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -2660,7 +2675,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                auto * gate_input = cur;
+                cur = build_lora_mm_id(gate_exps, gate_input, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                if (high) {
+                    cur = ggml_add(ctx0, cur, ggml_mul_mat_id(ctx0, high->lingdt_expert_gate, gate_input, high_ids));
+                }
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2771,6 +2790,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        if (high) {
+            experts = ggml_add(ctx0, experts, ggml_mul_mat_id(ctx0, high->lingdt_expert_down, cur, high_ids));
+        }
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2780,8 +2802,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
+    ggml_tensor * experts = cache.slots == nullptr || high ?
+        build_experts(cur, selected_experts, nullptr, high == nullptr) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
