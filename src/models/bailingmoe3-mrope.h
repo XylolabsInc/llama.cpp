@@ -6,6 +6,16 @@
 #include <array>
 #include <cmath>
 
+class llm_graph_result;
+struct llama_cparams;
+struct llama_hparams;
+struct llama_rope_params;
+
+ggml_tensor * bailingmoe3_build_mrope_factors(ggml_context * ctx, llm_graph_result * res, const llama_hparams & hparams,
+        const llama_cparams & cparams);
+ggml_tensor * bailingmoe3_build_mrope(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * pos, ggml_tensor * factors,
+        const llama_hparams & hparams, const llama_rope_params & rp);
+
 // M-RoPE of the VL models: the original code turns the first h + w rope pairs alternately with the height and the width
 // position and the last t pairs with the temporal one, and pair i keeps frequency i. ggml has contiguous sections
 // [t, h, w], so the pairs are moved into those sections and every slot gets the frequency of the pair it holds.

@@ -29,7 +29,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     hparams.f_final_logit_softcapping = 0.0f;
     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     hparams.f_final_logit_softcapping, false);
 
-    // drafts for M-RoPE targets carry degenerate sections [n_rot/2, 0, 0, 0]
+    // Base drafts use degenerate M-RoPE sections. Ling MLA uses all three axes.
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
     ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE,       hparams.dflash_block_size,       false);
@@ -84,7 +84,14 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     LLAMA_LOG_INFO("%s: DFlash extract_layers = [%s]\n", __func__, layers.c_str());
 
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
-    if (hparams.dsv4_hc_mult > 0) {
+    std::string backbone_name;
+    if (ml.get_key(LLM_KV_DFLASH_BACKBONE, backbone_name, false)) {
+        if (backbone_name != "ling3_mla" || variant != VARIANT_DSPARK || hparams.dsv4_hc_mult > 0) {
+            throw std::runtime_error("unsupported DFlash backbone: " + backbone_name);
+        }
+        backbone = BACKBONE_LING3_MLA;
+        load_hparams_ling3_mla(ml);
+    } else if (hparams.dsv4_hc_mult > 0) {
         load_hparams_dsv4(ml);
         backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
     } else if (ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false)) {
@@ -100,6 +107,11 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
+    if (backbone == BACKBONE_LING3_MLA &&
+            std::find(hparams.rope_pattern.begin(), hparams.rope_pattern.begin() + hparams.n_layer(), 0) !=
+            hparams.rope_pattern.begin() + hparams.n_layer()) {
+        throw std::runtime_error("Ling DSpark requires RoPE on every layer");
+    }
 
     type = LLM_TYPE_UNKNOWN;
 }
@@ -147,11 +159,12 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case BACKBONE_DSV4:
         case BACKBONE_DSV41:          load_tensors_layers_dsv4();           break;
         case BACKBONE_MISTRAL_LARGE4: load_tensors_layers_mistral_large4(); break;
+        case BACKBONE_LING3_MLA:      load_tensors_layers_ling3_mla();      break;
     }
 }
 
 llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
-    // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
+    // DSpark MLA backbones store a single latent K per position in the SWA cache.
     if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
@@ -732,6 +745,7 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
                 case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
+                case BACKBONE_LING3_MLA:      return std::make_unique<graph_ling3_mla>(params);
             }
             switch (variant) {
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);

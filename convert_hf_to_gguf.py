@@ -136,7 +136,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--dspark", action="store_true",
-        help="Export only the DeepSeek-V4, Mistral Large 4 or Inkling 2 DSpark draft tensors as a separate GGUF.",
+        help="Export the DSpark draft as a separate GGUF (DeepSeek-V4, Mistral Large 4, Inkling 2 or Ling-3.3-flash).",
     )
     parser.add_argument(
         "--mistral-format", action="store_true",
@@ -295,8 +295,11 @@ def main() -> None:
             elif model_architecture in ("Inkling2ForConditionalGeneration", "Inkling2ForCausalLM", "Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM"):
                 from conversion.inkling2 import Inkling2DSparkModel
                 model_class = Inkling2DSparkModel
+            elif hparams.get("dspark_config", {}).get("architectures") == ["LingV3ForCausalLMDSparkMLA"]:
+                from conversion.bailingmoe3 import Ling3DSparkModel
+                model_class = Ling3DSparkModel
             elif model_architecture not in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"):
-                logger.error("--dspark is only supported for DeepseekV4ForCausalLM, DeepseekV41ForCausalLM, Mistral Large 4 and Inkling 2")
+                logger.error("--dspark is only supported for DeepSeek-V4, DeepSeek-V4.1, Mistral Large 4, Inkling 2 and Ling-3.3-flash")
                 sys.exit(1)
             elif model_architecture == "DeepseekV41ForCausalLM":
                 from conversion.deepseek41 import DeepseekV41DSparkModel

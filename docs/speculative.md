@@ -146,6 +146,17 @@ The Inkling 2 drafter supports `--spec-draft-sampling probabilistic`:
 at a positive request temperature, each drawn token conditions the next one, and the target verifies the draft by
 rejection sampling.
 
+Ling-3.3-flash's drafter ([`inclusionAI/Ling-3.3-flash-dspark`](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark))
+is a bundle of its own with MLA and MoE layers. Export it with `--dspark`, config and tokenizer come from the target:
+
+```bash
+python convert_hf_to_gguf.py /path/to/Ling-3.3-flash-dspark --dspark \
+    --target-model-dir /path/to/Ling-3.3-flash --outtype bf16 --outfile dspark-Ling-3.3-flash-BF16.gguf
+
+llama-server -m Ling-3.3-flash.gguf -md dspark-Ling-3.3-flash-BF16.gguf \
+    --spec-type draft-dspark --spec-draft-n-max 5 --jinja
+```
+
 Currently only drafts with a Qwen3 backbone are supported; support for other backbones
 (e.g. Gemma4) is planned.
 

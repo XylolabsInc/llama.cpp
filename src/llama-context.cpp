@@ -277,7 +277,14 @@ llama_context::llama_context(
 
         // draft reads the concatenated target layer features
         if (params.ctx_other) {
-            const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
+            const auto & model_tgt = params.ctx_other->get_model();
+            const auto & hparams_tgt = model_tgt.hparams;
+            if (model.arch == LLM_ARCH_DFLASH && hparams.swa_by_rows &&
+                    (model_tgt.arch != LLM_ARCH_BAILINGMOE3 || !model_tgt.tok_embd || !model_tgt.output ||
+                     model_tgt.vocab.n_tokens() != model.vocab.n_tokens() ||
+                     (hparams_tgt.use_mrope() && hparams_tgt.rope_sections != hparams.rope_sections))) {
+                throw std::runtime_error("Ling DSpark requires a BailingMoE3 target with matching vocabulary and M-RoPE sections");
+            }
 
             for (const auto id : model.target_layer_ids) {
                 if (id < 0 || (uint32_t) id > hparams_tgt.n_layer()) {

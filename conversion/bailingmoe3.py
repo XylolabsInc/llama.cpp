@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
+import math
 import re
 
-from typing import Callable, Iterable, TYPE_CHECKING
+from typing import Callable, Iterable, Iterator, TYPE_CHECKING
 
 import torch
 
@@ -430,6 +432,220 @@ class BailingMoeV3VLModel(BailingMoeV3Model):
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         data_torch = self._permute_mla_rope_if_needed(data_torch, name, bid)
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+class Ling3DSparkModel(BailingMoeV3VLModel):
+    model_arch = gguf.MODEL_ARCH.DFLASH
+
+    _ROOT_TENSORS = {
+        "dspark.target_proj.weight":          (gguf.MODEL_TENSOR.FC, ".weight"),
+        "dspark.target_norm.weight":          (gguf.MODEL_TENSOR.ENC_OUTPUT_NORM, ".weight"),
+        "dspark.final_layernorm.weight":      (gguf.MODEL_TENSOR.OUTPUT_NORM, ".weight"),
+        "dspark.markov_head.markov_w1.weight": (gguf.MODEL_TENSOR.DSPARK_MARKOV_W1, ".weight"),
+        "dspark.markov_head.markov_w2.weight": (gguf.MODEL_TENSOR.DSPARK_MARKOV_W2, ".weight"),
+        "dspark.confidence_head.proj.weight": (gguf.MODEL_TENSOR.DSPARK_CONF_PROJ, ".weight"),
+        "dspark.confidence_head.proj.bias":   (gguf.MODEL_TENSOR.DSPARK_CONF_PROJ, ".bias"),
+    }
+
+    def __init__(self, dir_model, *args, target_model_dir=None, **kwargs):
+        if target_model_dir is None:
+            raise ValueError("Ling DSpark requires --target-model-dir with the target config and tokenizer")
+        if kwargs.get("fuse_gate_up_exps"):
+            raise ValueError("Ling DSpark requires separate expert gate and up tensors")
+
+        bundle = json.loads((dir_model / "config.json").read_text(encoding="utf-8"))
+        draft = bundle.get("dspark_config", {})
+        if (bundle.get("dspark_bundle_format") != "namespaced_safetensors"
+                or bundle.get("dspark_bundle_version") != 1
+                or draft.get("architectures") != ["LingV3ForCausalLMDSparkMLA"]):
+            raise ValueError("Expected a version 1 namespaced Ling DSpark bundle")
+
+        target = json.loads((target_model_dir / "config.json").read_text(encoding="utf-8"))
+        target_text = target.get("text_config", target)
+        text = bundle["text_config"]
+        for key in ("hidden_size", "vocab_size", "num_hidden_layers", "rope_theta", "mrope_section"):
+            if text[key] != target_text.get(key):
+                raise ValueError(f"Ling DSpark target config differs in {key!r}")
+
+        config = {**text, **draft, "index_compress_ratio": 1}
+        if (config["attention_type"] != "mla" or config["layer_group_size"] != 1
+                or config["first_k_dense_replace"] != 0 or config["num_nextn_predict_layers"] != 0
+                or config.get("quantization_config") or config.get("use_mla_nope") or config.get("no_rope_layers")
+                or config.get("use_bias") or config["gated_attention_proj_granularity_type"] != "head_wise"
+                or any(config.get(flag) for flag in self.UNSUPPORTED_FLAGS)):
+            raise ValueError("Ling DSpark requires plain MLA with head-wise gates and MoE on every layer")
+
+        if (config["markov_head_type"] != "vanilla" or not config["confidence_head_with_markov"]
+                or not config.get("sample_from_anchor", True) or not config.get("enable_confidence_head", True)
+                or config.get("draft_vocab_size", config["vocab_size"]) != config["vocab_size"]):
+            raise ValueError("Ling DSpark requires anchor sampling, a full vocabulary and vanilla Markov with confidence")
+
+        if (config["rope_theta"] <= 0 or config.get("rope_scaling")
+                or (config.get("rope_parameters") or {}).get("rope_type", "default") != "default"):
+            raise ValueError("Ling DSpark requires unscaled Bailing M-RoPE")
+        sections = config["mrope_section"]
+        if (len(sections) != 3 or min(sections) <= 0 or sections[1] != sections[2]
+                or 2 * sum(sections) != config["qk_rope_head_dim"]):
+            raise ValueError("Invalid Ling DSpark M-RoPE sections")
+
+        groups = config["n_group"]
+        experts = config["num_experts"]
+        if (config["hidden_act"] != "silu" or config["score_function"] != "sigmoid"
+                or config.get("router_dtype", "fp32") != "fp32" or not config["norm_topk_prob"]
+                or not config["moe_router_enable_expert_bias"] or config["num_shared_experts"] != 1
+                or not math.isfinite(config["routed_scaling_factor"]) or config["routed_scaling_factor"] <= 0
+                or not 1 < groups < experts or experts % groups != 0
+                or not 0 < config["topk_group"] < groups
+                or not 0 < config["num_experts_per_tok"] <= config["topk_group"] * (experts // groups)):
+            raise ValueError("Unsupported Ling DSpark grouped sigmoid router configuration")
+
+        taps = config["target_layer_ids"]
+        if (config["num_target_layers"] != text["num_hidden_layers"] or not taps or sorted(set(taps)) != taps
+                or not all(0 <= layer < config["num_target_layers"] for layer in taps)
+                or not 0 <= config["mask_token_id"] < config["vocab_size"]
+                or config["block_size"] < 2 or config["swa_window_size"] <= 0):
+            raise ValueError("Invalid Ling DSpark target layers, mask token, block size or sliding window")
+
+        # Heads in the GGUF cache are latent MQA heads. MLA projections still use num_attention_heads.
+        config["num_key_value_heads"] = 1
+        config.pop("head_dim", None)
+        config.pop("intermediate_size", None)
+        config.pop("rope_parameters", None)
+        super().__init__(dir_model, *args, hparams=config, target_model_dir=target_model_dir, **kwargs)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None):
+        if remote_hf_model_id is not None:
+            raise ValueError("Ling DSpark requires a local Safetensors bundle")
+        index = self.dir_model / "draft_model.safetensors.index.json"
+        weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map or set(weight_map.values()) != {"draft_model.safetensors"}:
+            raise ValueError("Ling DSpark index must name draft_model.safetensors for every tensor")
+
+        self._expected_shapes = self._draft_tensor_shapes()
+        tensors = self.index_local_tensors("draft_model")
+        if tensors.keys() != self._expected_shapes.keys():
+            missing = sorted(self._expected_shapes.keys() - tensors.keys())
+            unknown = sorted(tensors.keys() - self._expected_shapes.keys())
+            raise ValueError(f"Ling DSpark tensors missing: {missing}; unknown: {unknown}")
+        return tensors
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]]:
+        return item
+
+    def _draft_tensor_shapes(self) -> dict[str, tuple[int, ...]]:
+        h = self.hparams
+        embd, vocab, heads = h["hidden_size"], h["vocab_size"], h["num_attention_heads"]
+        q_rank, kv_rank = h["q_lora_rank"], h["kv_lora_rank"]
+        nope, rope, value = h["qk_nope_head_dim"], h["qk_rope_head_dim"], h["v_head_dim"]
+        rank = h["markov_rank"]
+        experts, ffn, shared = h["num_experts"], h["moe_intermediate_size"], h["moe_shared_expert_intermediate_size"]
+        tensors = {
+            "dspark.target_proj.weight":          (embd, len(h["target_layer_ids"]) * embd),
+            "dspark.target_norm.weight":          (embd,),
+            "dspark.final_layernorm.weight":      (embd,),
+            "dspark.markov_head.markov_w1.weight": (vocab, rank),
+            "dspark.markov_head.markov_w2.weight": (vocab, rank),
+            "dspark.confidence_head.proj.weight": (1, embd + rank),
+            "dspark.confidence_head.proj.bias":   (1,),
+        }
+        per_layer = {
+            "input_layernorm.weight":            (embd,),
+            "post_attention_layernorm.weight":   (embd,),
+            "attention.q_a_proj.weight":         (q_rank, embd),
+            "attention.q_a_layernorm.weight":    (q_rank,),
+            "attention.q_b_proj.weight":         (heads * (nope + rope), q_rank),
+            "attention.kv_a_proj_with_mqa.weight": (kv_rank + rope, embd),
+            "attention.kv_a_layernorm.weight":   (kv_rank,),
+            "attention.kv_b_proj.weight":        (heads * (nope + value), kv_rank),
+            "attention.g_proj.weight":           (heads, embd),
+            "attention.dense.weight":            (embd, heads * value),
+            "mlp.gate.weight":                   (experts, embd),
+            "mlp.gate.expert_bias":              (experts,),
+            "mlp.shared_experts.gate_proj.weight": (shared, embd),
+            "mlp.shared_experts.up_proj.weight":   (shared, embd),
+            "mlp.shared_experts.down_proj.weight": (embd, shared),
+        }
+        for expert in range(experts):
+            per_layer[f"mlp.experts.{expert}.gate_proj.weight"] = (ffn, embd)
+            per_layer[f"mlp.experts.{expert}.up_proj.weight"]   = (ffn, embd)
+            per_layer[f"mlp.experts.{expert}.down_proj.weight"] = (embd, ffn)
+
+        for layer in range(h["num_hidden_layers"]):
+            tensors.update((f"dspark.layers.{layer}.{name}", shape) for name, shape in per_layer.items())
+        return tensors
+
+    def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
+        for name, tensor in super().get_tensors():
+            shape = self._expected_shapes[name]
+            dtype = torch.float32 if name.endswith(".expert_bias") else torch.bfloat16
+            if tensor.shape != shape or tensor.dtype != dtype:
+                raise ValueError(f"{name} has shape/type {tuple(tensor.shape)}/{tensor.dtype}, expected {shape}/{dtype}")
+            yield name, tensor
+
+    def set_gguf_parameters(self):
+        TextModel.set_gguf_parameters(self)
+        h = self.hparams
+        writer = self.gguf_writer
+        writer.add_string("dflash.backbone", "ling3_mla")
+        writer.add_vocab_size(h["vocab_size"])
+        writer.add_q_lora_rank(h["q_lora_rank"])
+        writer.add_kv_lora_rank(h["kv_lora_rank"])
+        writer.add_key_length(h["kv_lora_rank"] + h["qk_rope_head_dim"])
+        writer.add_value_length(h["kv_lora_rank"])
+        writer.add_key_length_mla(h["qk_nope_head_dim"] + h["qk_rope_head_dim"])
+        writer.add_value_length_mla(h["v_head_dim"])
+        writer.add_rope_dimension_count(h["qk_rope_head_dim"])
+        writer.add_rope_dimension_sections([*h["mrope_section"], 0])
+        writer.add_rope_scaling_type(gguf.RopeScalingType.NONE)
+        writer.add_sliding_window(h["swa_window_size"])
+        writer.add_causal_attention(False)
+        writer.add_block_size(h["block_size"])
+        writer.add_target_layers([layer + 1 for layer in h["target_layer_ids"]])
+        writer.add_sample_from_anchor(True)
+        writer.add_has_confidence_head(True)
+        if h.get("logit_scale", 1.0) != 1.0:
+            writer.add_logit_scale(h["logit_scale"])
+        writer.add_expert_feed_forward_length(h["moe_intermediate_size"])
+        writer.add_expert_shared_feed_forward_length(h["moe_shared_expert_intermediate_size"])
+        writer.add_expert_shared_count(h["num_shared_experts"])
+        writer.add_expert_weights_scale(h["routed_scaling_factor"])
+        writer.add_expert_weights_norm(h["norm_topk_prob"])
+
+        for key, add in (
+            ("expert_swiglu_limit_list", writer.add_swiglu_clamp_exp),
+            ("share_expert_swiglu_limit_list", writer.add_swiglu_clamp_shexp),
+        ):
+            limits = h.get(key) or []
+            limits = [float(limit or 0) for limit in limits[:self.block_count]]
+            if any(limit < 0 or not math.isfinite(limit) for limit in limits):
+                raise ValueError(f"Invalid Ling DSpark {key}")
+            add(limits + [0.0] * (self.block_count - len(limits)))
+
+    def set_vocab(self):
+        original_dir = self.dir_model
+        self.dir_model = self.target_model_dir
+        try:
+            super().set_vocab()
+        finally:
+            self.dir_model = original_dir
+        self.gguf_writer.add_mask_token_id(self.hparams["mask_token_id"])
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name in self._ROOT_TENSORS:
+            tensor, suffix = self._ROOT_TENSORS[name]
+            name = self.format_tensor_name(tensor, suffix=suffix)
+        else:
+            name = "model." + name.removeprefix("dspark.")
+            if name.endswith(".expert_bias"):
+                name += ".bias"
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if (self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.ATTN_GATE, bid)
+                or self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.DSPARK_CONF_PROJ, bid)):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
 @ModelBase.register("BailingMoeV3VLForConditionalGeneration")

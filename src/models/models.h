@@ -1681,6 +1681,7 @@ struct llama_model_dflash : public llama_model_base {
         BACKBONE_DSV4,
         BACKBONE_DSV41,
         BACKBONE_MISTRAL_LARGE4,
+        BACKBONE_LING3_MLA,
     };
 
     variant_type  variant  = VARIANT_DFLASH;
@@ -1689,6 +1690,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);
     void load_hparams_mistral_large4(llama_model_loader & ml);
+    void load_hparams_ling3_mla(llama_model_loader & ml);
     void load_tensors_dflash2();
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
@@ -1696,6 +1698,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
+    void load_tensors_layers_ling3_mla();
 
     template <bool is_enc>
     struct graph : public llm_graph_context {
@@ -1754,6 +1757,10 @@ struct llama_model_dflash : public llama_model_base {
     // Mistral Large 4 DSpark: dense MLA stages, non-causal, rnn markov head
     struct graph_mistral_large4 : public llm_graph_context {
         graph_mistral_large4(const llm_graph_params & params);
+    };
+
+    struct graph_ling3_mla : public llm_graph_context {
+        graph_ling3_mla(const llm_graph_params & params);
     };
 
     // graph helpers shared by the backbones
@@ -3691,6 +3698,14 @@ struct llama_model_bailingmoe3 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
+
+    static ggml_tensor * build_mla_q(const llm_graph_context & g, ggml_tensor * x, const llama_layer & layer,
+            const std::function<ggml_tensor *(ggml_tensor *)> & rope, int il, ggml_tensor ** q_cmpr = nullptr);
+    static std::pair<ggml_tensor *, ggml_tensor *> build_mla_kv(const llm_graph_context & g, ggml_tensor * x,
+            const llama_layer & layer, const std::function<ggml_tensor *(ggml_tensor *)> & rope, int il);
+    static ggml_tensor * build_mla_out(const llm_graph_context & g, const llama_layer & layer, ggml_tensor * x,
+            ggml_tensor * attn, int il);
+    static ggml_tensor * build_moe(const llm_graph_context & g, const llama_layer & layer, ggml_tensor * x, int il);
 
     // the k-pool indexer is the one of glm5-next, with RoPE
     struct graph : public llama_model_glm5_next::graph {

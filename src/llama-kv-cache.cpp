@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -1071,6 +1072,40 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+using swa_row_key = std::tuple<llama_pos, llama_pos, llama_pos, uint32_t>;
+
+static swa_row_key swa_row_order(const llama_kv_cells & cells, uint32_t i) {
+    const auto & ext = cells.ext_get(i);
+    return { cells.pos_get(i), ext.y, ext.x, i };
+}
+
+// Ling image rows share a temporal position and are ordered by height, then width.
+static swa_row_key swa_row_start(const llama_kv_cells & cells, llama_seq_id seq_id, uint32_t n_keep,
+        llama_pos before = INT32_MAX) {
+    const auto & seq = cells.seq_pos_get(seq_id);
+    auto it = seq.lower_bound({ before, 0 });
+    for (uint32_t i = 0; i < n_keep; ++i) {
+        if (it == seq.begin()) {
+            return { -1, 0, 0, 0 };
+        }
+        --it;
+    }
+
+    const auto first = seq.lower_bound({ it->first, 0 });
+    const auto end   = seq.upper_bound({ it->first, UINT32_MAX });
+    if (std::next(first) == end) {
+        return swa_row_order(cells, it->second);
+    }
+
+    std::vector<swa_row_key> rows;
+    for (auto row = first; row != end; ++row) {
+        rows.push_back(swa_row_order(cells, row->second));
+    }
+    const auto start = rows.begin() + std::distance(first, it);
+    std::nth_element(rows.begin(), start, rows.end());
+    return *start;
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -1189,6 +1224,18 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         uint32_t n_tested = 0;
 
+        std::unordered_map<llama_seq_id, swa_row_key> swa_starts;
+        const auto is_swa_masked = [&](uint32_t idx, llama_seq_id sid) {
+            if (n_swa > 1 && hparams.swa_by_rows) {
+                auto [it, added] = swa_starts.try_emplace(sid);
+                if (added) {
+                    it->second = swa_row_start(cells, sid, hparams.n_swa_cache());
+                }
+                return swa_row_order(cells, idx) < it->second;
+            }
+            return llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(idx), cells.seq_pos_max(sid) + 1);
+        };
+
         // for continuous slots, we test that all tokens in the ubatch fit, starting from the current head
         // for non-continuous slots, we test the tokens one by one
         const uint32_t n_test = cont ? n_tokens : 1;
@@ -1220,8 +1267,6 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 bool can_use = cells.is_empty(idx);
 
                 if (!can_use && cells.seq_count(idx) == 1) {
-                    const llama_pos pos_cell = cells.pos_get(idx);
-
                     // (disabled) causal mask
                     // note: it's better to purge any "future" tokens beforehand
                     //if (cells.seq_has(idx, seq_id)) {
@@ -1232,12 +1277,11 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (is_swa_masked(idx, seq_id_cell)) {
                             can_use = true;
                         }
                     }
                 } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
-                    const llama_pos pos_cell = cells.pos_get(idx);
                     const auto &    seq_set  = cells.seq_get_all(idx);
 
                     // SWA mask
@@ -1245,7 +1289,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
                         if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            !is_swa_masked(idx, seq_id_cell)) {
                             can_use = false;
                             break;
                         }
@@ -1310,13 +1354,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             const auto idx = sinfo.idxs[s][ii];
 
             if (!cells.is_empty(idx)) {
-                // the cell can be shared by several sequences (see find_slot)
-                const auto &    seq_set = cells.seq_get_all(idx);
-                const llama_pos pos     = cells.pos_get(idx);
+                // Positional SWA purges through the overwritten position. A row window can cut inside that position.
+                if (!hparams.swa_by_rows) {
+                    const auto &    seq_set = cells.seq_get_all(idx);
+                    const llama_pos pos     = cells.pos_get(idx);
 
-                for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
-                    if (seq_set.test(seq_id)) {
-                        seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
+                    for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
+                        if (seq_set.test(seq_id)) {
+                            seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
+                        }
                     }
                 }
 
@@ -1544,7 +1590,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     uint32_t n_max = 0;
 
-    const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+    const auto slices = get_kv_rows_slices(ubatch, n_slices, hparams.swa_by_rows ? 0 : n_swa, swa_type);
 
     for (uint32_t s = 0; s < n_slices; ++s) {
         // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
@@ -1887,6 +1933,16 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    std::array<swa_row_key, LLAMA_MAX_SEQ> swa_starts;
+    const bool swa_by_rows = swa && n_swa > 1 && args.hparams.swa_by_rows && args.block_uniform;
+    if (swa_by_rows) {
+        for (uint32_t s = 0; s < ubatch->n_seqs_unq; ++s) {
+            const llama_seq_id seq_id = ubatch->seq_id_unq[s];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            swa_starts[seq_id] = swa_row_start(cells, seq_id, n_swa - 1, ubatch->pos[seq_first[seq_id]]);
+        }
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
@@ -2000,7 +2056,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (swa) {
                     // see llama_non_causal_type
                     const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
-                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    const bool outside = swa_by_rows ? swa_row_order(cells, j) < swa_starts[seq_id]
+                                                     : llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1);
+                    if (!in_span && outside) {
                         goto skip;
                     }
                 }
@@ -2070,7 +2128,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, hparams.swa_by_rows ? 0 : n_swa, swa_type), data, n_rows);
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -2550,6 +2608,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         const auto & cells = v_cells[s];
 
+        const bool swa_by_rows = hparams.swa_by_rows && n_swa > 1 && seq_id != -1;
+        const auto swa_start = swa_by_rows ? swa_row_start(cells, seq_id, hparams.n_swa_cache()) : swa_row_key{};
+
         // Count the number of cells with the specified seq_id
         // Find all the ranges of cells with this seq id (or all, when -1)
         uint32_t cell_range_begin = cells.size();
@@ -2562,7 +2623,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                const bool is_masked = swa_by_rows ? swa_row_order(cells, i) < swa_start
+                                                   : llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;
             }
