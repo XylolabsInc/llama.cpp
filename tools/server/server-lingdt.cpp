@@ -78,6 +78,20 @@ bool unicode_space(uint32_t codepoint) {
            codepoint == 0x2029 || codepoint == 0x202f || codepoint == 0x205f || codepoint == 0x3000;
 }
 
+// a CJK unified ideograph (U+4E00 to U+9FFF) in valid UTF-8
+bool has_chinese(const std::string & text) {
+    for (size_t i = 0; i + 2 < text.size(); ++i) {
+        const auto byte = [&](size_t j) { return static_cast<uint32_t>(static_cast<unsigned char>(text[i + j])); };
+        if ((byte(0) & 0xf0) == 0xe0) {
+            const uint32_t codepoint = (byte(0) & 0x0f) << 12 | (byte(1) & 0x3f) << 6 | (byte(2) & 0x3f);
+            if (codepoint >= 0x4e00 && codepoint <= 0x9fff) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::vector<std::array<int32_t, 2>> text_offsets(const llama_vocab * vocab, const llama_tokens & row,
                                                size_t begin, size_t end, const std::string & text,
                                                std::vector<bool> & whitespace) {
@@ -281,7 +295,9 @@ lingdt_request lingdt_parse(const llama_vocab * vocab, const json & body) {
             tokens.push_back(token.get<llama_token>());
         }
     } else if (result.task == lingdt_request::kind::extract) {
-        const auto lang = body.value("lang", std::string("en"));
+        result.content = body.at("content").get<std::string>();
+        // like the model's own row builder: the language of the field queries follows the content
+        const auto lang = body.value("lang", std::string(has_chinese(result.content) ? "zh" : "en"));
         if (lang != "en" && lang != "zh") {
             throw std::invalid_argument("LingDT field language must be en or zh");
         }
@@ -294,7 +310,6 @@ lingdt_request lingdt_parse(const llama_vocab * vocab, const json & body) {
         if (!history.empty()) {
             append_block(tokens, vocab, history, history_begin, history_end);
         }
-        result.content = body.at("content").get<std::string>();
         const size_t start = tokens.size() + 1;
         append_block(tokens, vocab, result.content, content_begin, content_end);
         result.offsets = text_offsets(vocab, tokens, start, tokens.size() - 1, result.content, result.whitespace);
@@ -305,7 +320,7 @@ lingdt_request lingdt_parse(const llama_vocab * vocab, const json & body) {
         std::unordered_set<std::string> unique;
         for (const auto & field : fields) {
             auto name = strip(field.at("name").get<std::string>());
-            const auto desc = field.value("description", std::string());
+            const auto desc = strip(field.value("description", std::string()));
             if (name.empty() || !unique.insert(name).second) {
                 throw std::invalid_argument("LingDT field names must be distinct and nonempty");
             }
