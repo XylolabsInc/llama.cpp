@@ -142,6 +142,12 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
             layer.ffn_up_exps = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", il), { n_embd, hparams.n_ff_exp(), n_expert }, trunk_flags);
             layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { hparams.n_ff_exp(), n_embd, n_expert }, trunk_flags);
             if (lingdt) {
+                // LingDT's F32 reference depends on keeping the routed products in F32.
+                for (const auto * weight : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps}) {
+                    if (weight && weight->type == GGML_TYPE_F32) {
+                        prec_policy.set_acc(weight, GGML_PREC_F32);
+                    }
+                }
                 const auto ids = tn(LLM_TENSOR_LINGDT_EXPERT_IDS, nullptr, il);
                 const auto up = tn(LLM_TENSOR_LINGDT_EXPERT_UP, "weight", il);
                 if (const auto * meta = ml.get_tensor_meta(up.str().c_str())) {

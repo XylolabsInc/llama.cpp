@@ -520,6 +520,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
+static bool ggml_cuda_mul_mat_id_precise_f32(const ggml_tensor * dst, const int cc) {
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && dst->src[0]->type == GGML_TYPE_F32 &&
+           ggml_prec_get_acc(dst) == GGML_PREC_F32;
+}
+
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
@@ -528,6 +533,10 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
+        return true;
+    }
+
+    if (ggml_cuda_mul_mat_id_precise_f32(dst, cc)) {
         return true;
     }
 
@@ -580,8 +589,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
+    // MMF feeds TF32 operands to the tensor cores even when cuBLAS TF32 is disabled.
+    const bool precise_f32 = ggml_cuda_mul_mat_id_precise_f32(dst, cc);
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
+    if (!precise_f32 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+            (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
@@ -744,7 +756,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
 
-        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        if (precise_f32) {
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_slice, &src1_slice, &dst_slice);
+        } else {
+            ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        }
         CUDA_CHECK(cudaGetLastError());
 
         src1_data_cur += src1_slice.nb[2];
