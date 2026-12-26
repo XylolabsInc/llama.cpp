@@ -4046,6 +4046,9 @@ llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * des
         model->hparams.n_ff_arr[i] = desc->n_ff;
     }
 
+    // Ling DSpark, the DFlash drafter with MLA: one K/V head whose key also holds the rotary part
+    model->hparams.swa_by_rows = arch == LLM_ARCH_DFLASH && desc->n_head_kv == 1 && desc->n_embd_head_k != desc->n_embd_head_v;
+
     return model;
 }
 
