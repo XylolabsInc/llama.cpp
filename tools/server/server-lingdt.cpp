@@ -343,6 +343,9 @@ lingdt_head::lingdt_head(const llama_model * model) {
         meta(model, "bailingmoe3.lingdt.multi_decoder") != "pure_rsp_v1_map") {
         throw std::runtime_error("requires a LingDT-Decision-Fast-1.1 version-1 GGUF");
     }
+    if (llama_vocab_n_tokens(llama_model_get_vocab(model)) <= field_end) {
+        throw std::runtime_error("the vocabulary has no LingDT markers");
+    }
     const auto read = [model](const std::string & name, size_t input, size_t rows) {
         const ggml_tensor * tensor = llama_model_lingdt_tensor(model, name.c_str());
         if (!tensor || tensor->type != GGML_TYPE_F32 ||
@@ -424,7 +427,7 @@ json lingdt_head::choice(const lingdt_request & request, const std::vector<const
         for (size_t i = 0; i < count; ++i) {
             probabilities[i] = std::exp(scores[i] - normalizer);
         }
-        return {{"selected", {order.front()}}, {"scores", scores}, {"probabilities", probabilities}};
+        return {{"selected", json::array({order.front()})}, {"scores", scores}, {"probabilities", probabilities}};
     }
 
     for (float & value : pooled) {

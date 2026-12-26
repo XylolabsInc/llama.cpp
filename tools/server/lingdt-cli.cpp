@@ -58,7 +58,8 @@ int main(int argc, char ** argv) {
                 }
                 std::cout << head.predict(request, states).dump() << '\n' << std::flush;
             } catch (const std::exception & e) {
-                std::cout << json{{"error", e.what()}}.dump() << '\n' << std::flush;
+                // the message can quote invalid UTF-8 from the input line
+                std::cout << json{{"error", e.what()}}.dump(-1, ' ', false, json::error_handler_t::replace) << '\n' << std::flush;
                 ok = false;
             }
         }

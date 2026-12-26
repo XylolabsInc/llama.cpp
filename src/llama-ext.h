@@ -190,4 +190,5 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
 
+// a decision head tensor of a LingDT model by name ("decision.*"), nullptr if there is none
 LLAMA_API const ggml_tensor * llama_model_lingdt_tensor(const llama_model * model, const char * name);

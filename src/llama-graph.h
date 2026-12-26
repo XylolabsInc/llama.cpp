@@ -1244,10 +1244,11 @@ struct llm_graph_context {
               ggml_tensor * slots  = nullptr,
                      bool   cached = true) const;
 
-    // set the precisions of a MUL_MAT_ID with the experts w
+    // LingDT decision graphs: the weight expanded to F32 if CPU and CUDA would quantize its input differently, else w
     ggml_tensor * lingdt_compute_weight(ggml_tensor * w) const;
     ggml_tensor * build_lingdt_expert_mm(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids) const;
 
+    // set the precisions of a MUL_MAT_ID with the experts w
     void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute

@@ -166,10 +166,12 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
                             {n_embd, hparams.n_ff_exp(), count}, trunk_flags);
                     layer.lingdt_expert_down = create_tensor(tn(LLM_TENSOR_LINGDT_EXPERT_DOWN, "weight", il),
                             {hparams.n_ff_exp(), n_embd, count}, trunk_flags);
-                    if (layer.lingdt_expert_ids->type != GGML_TYPE_F32 ||
-                        layer.lingdt_expert_up->type != GGML_TYPE_Q6_K ||
-                        layer.lingdt_expert_gate->type != GGML_TYPE_Q6_K ||
-                        layer.lingdt_expert_down->type != GGML_TYPE_Q6_K) {
+                    // the trunk tensors are null when they are skipped
+                    if (layer.lingdt_expert_ids &&
+                        (layer.lingdt_expert_ids->type != GGML_TYPE_F32 ||
+                         layer.lingdt_expert_up->type != GGML_TYPE_Q6_K ||
+                         layer.lingdt_expert_gate->type != GGML_TYPE_Q6_K ||
+                         layer.lingdt_expert_down->type != GGML_TYPE_Q6_K)) {
                         throw std::runtime_error("invalid LingDT high-precision expert types");
                     }
                 }
