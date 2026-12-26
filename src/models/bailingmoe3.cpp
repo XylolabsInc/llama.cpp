@@ -4,6 +4,13 @@
 #include <algorithm>
 
 void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
+    std::string decision_type;
+    lingdt = ml.get_key("bailingmoe3.decision.type", decision_type, false) && decision_type == "antdigital-lingdt";
+    if (lingdt) {
+        // The graph decodes quantized tensors in their original layout.
+        params.use_extra_bufts = false;
+    }
+
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,         hparams.n_embd_head_k_mla_impl);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,       hparams.n_embd_head_v_mla_impl);
@@ -55,8 +62,6 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
-    std::string decision_type;
-    lingdt = ml.get_key("bailingmoe3.decision.type", decision_type, false) && decision_type == "antdigital-lingdt";
     if (lingdt) {
         uint32_t version = 0;
         uint32_t dim = 0;

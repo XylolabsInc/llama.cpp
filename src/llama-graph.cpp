@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "models/models.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
@@ -1919,12 +1920,44 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+ggml_tensor * llm_graph_context::lingdt_compute_weight(ggml_tensor * w) const {
+    if (!cparams.embeddings || model.arch != LLM_ARCH_BAILINGMOE3 ||
+            !static_cast<const llama_model_bailingmoe3 &>(model).lingdt) {
+        return w;
+    }
+
+    // CPU and CUDA quantize the input to these products using different block widths.
+    // Expand one matrix at a time so both backends multiply the stored weights by F32 input.
+    switch (w->type) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q5_0:
+            return ggml_cast(ctx0, w, GGML_TYPE_F32);
+        default:
+            return w;
+    }
+}
+
+ggml_tensor * llm_graph_context::build_lingdt_expert_mm(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids) const {
+    ggml_tensor * w_compute = lingdt_compute_weight(w);
+    ggml_tensor * res = ggml_mul_mat_id(ctx0, w_compute, cur, ids);
+    if (w_compute != w) {
+        ggml_prec_set_acc(res, GGML_PREC_F32);
+    }
+    return res;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+    ggml_tensor * w_compute = lingdt_compute_weight(w);
+    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w_compute, cur_mm, get_weight_scale(w), get_input_scale(w));
+    if (w_compute != w) {
+        ggml_prec_set_acc(res, GGML_PREC_F32);
+    }
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -2011,12 +2044,15 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+        ggml_mul_mat_id_ext(ctx0, lingdt_compute_weight(w), cur_mm, ids, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
     set_prec_mm_id(res, w);
+    if (slots == nullptr && res->src[0] != w) {
+        ggml_prec_set_acc(res, GGML_PREC_F32);
+    }
 
     if (slots != nullptr && cached) {
         moe_cache->set_matmul_backend(*this, res, w);
@@ -2665,7 +2701,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             // separate gate and up path
             up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
             if (high) {
-                up = ggml_add(ctx0, up, ggml_mul_mat_id(ctx0, high->lingdt_expert_up, cur, high_ids));
+                up = ggml_add(ctx0, up, build_lingdt_expert_mm(high->lingdt_expert_up, cur, high_ids));
             }
             cb(up, "ffn_moe_up", il);
 
@@ -2678,7 +2714,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 auto * gate_input = cur;
                 cur = build_lora_mm_id(gate_exps, gate_input, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
                 if (high) {
-                    cur = ggml_add(ctx0, cur, ggml_mul_mat_id(ctx0, high->lingdt_expert_gate, gate_input, high_ids));
+                    cur = ggml_add(ctx0, cur, build_lingdt_expert_mm(high->lingdt_expert_gate, gate_input, high_ids));
                 }
                 cb(cur, "ffn_moe_gate", il);
             } else {
@@ -2791,7 +2827,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
         if (high) {
-            experts = ggml_add(ctx0, experts, ggml_mul_mat_id(ctx0, high->lingdt_expert_down, cur, high_ids));
+            experts = ggml_add(ctx0, experts, build_lingdt_expert_mm(high->lingdt_expert_down, cur, high_ids));
         }
         cb(experts, "ffn_moe_down", il);
 
