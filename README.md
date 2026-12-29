@@ -1,3 +1,18 @@
+# OmniEVIE in llama.cpp
+
+The [OmniEVIE branch](https://github.com/XylolabsInc/llama.cpp/tree/omnievie) adds multi-vector retrieval for text and images. After [building the tool and preparing the weights](https://github.com/XylolabsInc/llama.cpp/blob/omnievie/docs/omnievie.md), embed a page image:
+
+```bash
+./build/bin/llama-mtmd-embedding OmniEVIE-4B-BF16.gguf \
+  mmproj-OmniEVIE-4B-BF16.gguf page.png \
+  $'<|im_start|>user\n<__media__><|im_end|><|endoftext|>' d.f32 4608
+```
+
+BF16 embeddings compared with FP32, mean cosine per token: 0.9994 for queries, 0.973 for page images (128 queries, 64 pages).
+
+Models: [OmniEVIE collection](https://huggingface.co/collections/Xylolabs/omnievie-6b0a5bfe9598849affeaf295). More from [Xylolabs](https://xylolabs.com).
+
+<!-- verbatim -->
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
@@ -101,3 +116,4 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+<!-- /verbatim -->
