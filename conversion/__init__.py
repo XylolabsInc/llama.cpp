@@ -269,6 +269,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "MuseGlimmerAssistantModel": "muse_glimmer",
     "MuseGlimmerForConditionalGeneration": "muse_glimmer",
     "MobiusModel": "muse_glimmer",
+    "MobiusFlashModel": "qwen",
     "MuseSparkForConditionalGeneration": "muse_spark",
     "OpenELMForCausalLM": "openelm",
     "OpenJevModel": "qwen",

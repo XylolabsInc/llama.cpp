@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 from pathlib import Path
 from typing import Any, Callable, Iterable, TYPE_CHECKING
@@ -780,6 +781,126 @@ class Qwen3_5TextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         self._try_set_pooling_type()
+
+
+def _is_mobius_flash_checkpoint(dir_model: Path) -> bool:
+    path = dir_model / "decision_config.json"
+    if not path.is_file():
+        return False
+    decision = json.loads(path.read_text(encoding="utf-8"))
+    return (decision.get("format_id"), decision.get("base_family"), decision.get("member")) == (
+        "d4-code-readout-v1", "qwen3_5", "mobius-1-flash",
+    )
+
+
+@ModelBase.register_hparams_loader(_is_mobius_flash_checkpoint)
+def _load_mobius_flash_hparams(dir_model: Path) -> dict[str, Any]:
+    logger.info("gguf: detected mobius-1-flash; skipping vision and box, track, span, relation, extract, verify extensions")
+    hparams = json.loads((dir_model / "config.json").read_text(encoding="utf-8"))
+    hparams["architectures"] = ["MobiusFlashModel"]
+    hparams["text_config"].pop("architectures", None)
+    hparams["text_config"]["max_position_embeddings"] = 65536
+    hparams["decision"] = json.loads((dir_model / "decision_config.json").read_text(encoding="utf-8"))
+    return hparams
+
+
+@ModelBase.register("MobiusFlashModel")
+class MobiusFlashModel(Qwen3_5TextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35
+    no_mtp = True
+
+    @classmethod
+    def filter_tensors(cls, item):
+        if not item[0].startswith("model.language_model."):
+            return None
+        return super().filter_tensors(item)
+
+    def set_vocab(self):
+        from tokenizers import Tokenizer
+
+        # Use the BPE in tokenizer.json, including Qwen3.5's combining-mark-aware pre-tokenizer.
+        whole = Tokenizer.from_file(str(self.dir_model / "tokenizer.json"))
+        text = Tokenizer(whole.model)
+        text.normalizer, text.pre_tokenizer, text.post_processor = whole.normalizer, whole.pre_tokenizer, whole.post_processor
+        decision = self.hparams["decision"]
+        codes, ids = decision["codes"], decision["code_token_ids"]
+        if (len(set(codes)) != 255 or len(codes) != 255 or len(set(ids)) != 255
+                or [text.encode(code, add_special_tokens=False).ids for code in codes] != [[i] for i in ids]):
+            raise ValueError("mobius-1-flash option codes do not match the tokenizer")
+
+        vocab = {i: token for token, i in whole.get_vocab().items()}
+        added = whole.get_added_tokens_decoder()
+        size = self.hparams["vocab_size"]
+        for token in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"):
+            if whole.token_to_id(token) not in added:
+                raise ValueError(f"mobius-1-flash tokenizer has no added token {token}")
+        tokens = [vocab.get(i, f"[PAD{i}]") for i in range(size)]
+        # parse_special=false then leaves all caller text to the BPE.
+        types = [gguf.TokenType.CONTROL if i in added else gguf.TokenType.NORMAL if i in vocab
+                 else gguf.TokenType.UNUSED for i in range(size)]
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre("qwen35")
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(types)
+        gguf.SpecialVocab(self.dir_model, load_merges=True).add_to_gguf(self.gguf_writer)
+        self.gguf_writer.add_add_bos_token(False)
+        self.gguf_writer.add_add_eos_token(False)
+
+        template = (
+            "{% if state_only %}{{ 'user\\n' }}"
+            "{% if header %}Questions in this request:"
+            "{% for text in header %}{{ '\\n' }}{{ loop.index }}. {{ text }}{% endfor %}{{ '\\n\\n' }}{% endif %}"
+            "{{ 'State:\\n' }}{{ state }}{{ '\\n\\n' }}"
+            "{% else %}{{ 'Question:\\n' }}{{ instructions }}{{ '\\n\\nOptions:' }}"
+            "{% for o in options %}{{ '\\n' }}{{ o.label }}: {{ o.text }}{% endfor %}"
+            "{{ '\\n\\nReply with only the code of the best option.' }}{% endif %}"
+        )
+        self.gguf_writer.add_chat_template([{"name": "systemone", "template": template}])
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        decision = self.hparams["decision"]
+        loop = decision["recurrence"]
+        listing = decision["question_list"]
+        if (decision["layout"], decision["mode"], decision["header"], loop["scope"], listing["beyond"]) != (
+            "mobius-qwen/1", "prefix_bidir", "light", "all", "none",
+        ):
+            raise ValueError("unsupported mobius-1-flash prompt or recurrence layout")
+        writer = self.gguf_writer
+        writer.add_array(gguf.Keys.Loop.BLOCKS.format(arch=writer.arch), [i for block in loop["blocks"] for i in block])
+        writer.add_array(gguf.Keys.Loop.STEPS.format(arch=writer.arch), [float(step) for step in loop["steps"]])
+        writer.add_causal_attention(False)
+        writer.add_isolated_prefix(True)
+        writer.add_decision_type(gguf.DecisionType.MOBIUS_FLASH)
+        writer.add_decision_labels(decision["codes"])
+        writer.add_uint32(gguf.Keys.Decision.QUESTION_LIST_MAX.format(arch=writer.arch), listing["most"])
+        transform = decision["logit_transform"]
+        writer.add_logit_scale(transform["multiplier"])
+        if transform["softcap"] is not None:
+            writer.add_final_logit_softcapping(transform["softcap"])
+        temperatures = decision["temperature"]
+        for kind in ("choice", "score", "noul"):
+            default = temperatures.get("default", 1.0)
+            value = temperatures.get(kind, default)
+            by_count = {"default": default, **value} if isinstance(value, dict) else {"default": value}
+            for bucket, temp in by_count.items():
+                if not math.isfinite(temp) or temp <= 0:
+                    raise ValueError(f"invalid mobius-1-flash {kind} temperature: {temp}")
+                writer.add_decision_temperature(kind if bucket == "default" else f"{kind}.{bucket}", temp)
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from super().generate_extra_tensors()
+        from safetensors.torch import load_file
+
+        readout = load_file(self.dir_model / "readout.safetensors")["readout"]
+        if tuple(readout.shape) != (len(self.hparams["decision"]["codes"]), self.hparams["hidden_size"]):
+            raise ValueError(f"unexpected mobius-1-flash readout shape: {tuple(readout.shape)}")
+        yield "mobius_readout.weight", readout.float()
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.DECISION_READOUT, bid):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
 @ModelBase.register("MiniCPMOCRForSequenceClassification")

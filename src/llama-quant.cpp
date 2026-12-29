@@ -3395,7 +3395,8 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
         if (tm.category == TENSOR_CATEGORY_OUTPUT) { qs.has_tied_embeddings = false; }
     }
 
-    qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int)qs.model.hparams.n_layer_all;
+    const size_t n_reused = qs.model.arch == LLM_ARCH_QWEN35 ? qs.model.layer_reuse.size() : 0;
+    qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int) (qs.model.hparams.n_layer_all - n_reused);
 }
 
 // main quantization driver

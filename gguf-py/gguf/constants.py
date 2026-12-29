@@ -337,6 +337,8 @@ class Keys:
         START     = "{arch}.loop.start"
         END       = "{arch}.loop.end"
         COUNT     = "{arch}.loop.count"
+        BLOCKS    = "{arch}.loop.blocks"
+        STEPS     = "{arch}.loop.steps"
         GATE_RANK = "{arch}.loop.gate_rank"
         VARYING   = "{arch}.loop.varying"
 
@@ -397,6 +399,7 @@ class Keys:
         ROUTING_BLOCK_COUNT = "{arch}.decision.routing_block_count"
         HEAD_COUNT         = "{arch}.decision.head_count"
         MAX_HEAD_TOKENS    = "{arch}.decision.max_head_tokens"
+        QUESTION_LIST_MAX  = "{arch}.decision.question_list_max"
         STATE_END_TOKEN_ID = "{arch}.decision.state_end_token_id"
         LABELS             = "{arch}.decision.labels"  # the text of the token read for each option, in order
         TEMPERATURE        = "{arch}.decision.temperature.{name}"  # name: "<type>" or "<type>.<n_opt bucket>"
@@ -3781,6 +3784,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
         MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.DECISION_READOUT,
         MODEL_TENSOR.CLS_OUT,
         MODEL_TENSOR.ATTN_NORM,
         MODEL_TENSOR.ATTN_Q,
@@ -7988,6 +7992,7 @@ class DecisionType:
     VLLM_DECISION2 = "vllm-decision2"  # head over the end token of each option and the last token, one score per option
     VLLM_D3 = "vllm-d3"  # same as pplx-decider, non-causal attention
     MOBIUS = "vllm-sr-mobius-1"
+    MOBIUS_FLASH = "vllm-sr-mobius-1-flash"
     LFM2_D1 = "lfm2-d1"  # same as openjev, the labels depend on the question type
     LFM2_D1_OMNI = "lfm2-d1-omni"  # same head as laya on a bidirectional LFM2 trunk, other prompt layout
     LFM3_D1 = "lfm3-d1"  # same as lfm2-d1 on LFM3-VL, full attention layers read the prompt both ways

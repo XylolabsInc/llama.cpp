@@ -1459,6 +1459,9 @@ private:
 
         try {
             decision.init(model_tgt);
+            if (decision.is_mobius_flash() && llama_get_causal_attn(ctx_tgt)) {
+                throw std::runtime_error("mobius-1-flash requires non-causal attention for full-attention layers");
+            }
             decision.n_spans_max = llama_n_spans_max(ctx_tgt);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
@@ -7017,12 +7020,18 @@ void server_routes::init_routes() {
 
         // one task per variant of each question, or one task for all the questions, or per packed set
         const bool is_packed = decision.is_joint() || !set_ends.empty();
-        const bool return_tokens = decision.type == COMMON_DECISION_TYPE_MOBIUS && json_value(body, "return_tokens", false);
+        const bool return_tokens = decision.is_mobius() && json_value(body, "return_tokens", false);
         json prompts = json::object();
         auto & rd = res->rd;
         {
             std::vector<server_task> tasks;
-            if (decision.is_joint()) {
+            if (decision.is_mobius_flash()) {
+                for (size_t i = 0; i < questions.size(); ++i) {
+                    tasks.emplace_back(SERVER_TASK_TYPE_DECISION);
+                    tasks.back().id = rd.get_new_id();
+                }
+                decision.fill_tasks_mobius_flash(state, questions, tasks);
+            } else if (decision.is_joint()) {
                 server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                 task.id = rd.get_new_id();
                 decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
@@ -7051,15 +7060,17 @@ void server_routes::init_routes() {
                         server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                         task.id = rd.get_new_id();
                         decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
-                        if (return_tokens) {
-                            const auto & scope = task.decision.attn_scope;
-                            prompts[question.id] = {
-                                {"tokens", task.tokens.get_text_tokens()},
-                                {"state_length", std::find(scope.begin(), scope.end(), 1) - scope.begin()},
-                            };
-                        }
                         tasks.push_back(std::move(task));
                     }
+                }
+            }
+            if (return_tokens) {
+                for (size_t i = 0; i < tasks.size(); ++i) {
+                    const auto & scope = tasks[i].decision.attn_scope;
+                    prompts[questions[i].id] = {
+                        {"tokens", tasks[i].tokens.get_text_tokens()},
+                        {"state_length", std::find(scope.begin(), scope.end(), 1) - scope.begin()},
+                    };
                 }
             }
             if (decision.can_share_prompt()) {

@@ -243,6 +243,7 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
         case COMMON_DECISION_TYPE_VLLM_DECISION2:
         case COMMON_DECISION_TYPE_VLLM_D3:
         case COMMON_DECISION_TYPE_MOBIUS:
+        case COMMON_DECISION_TYPE_MOBIUS_FLASH:
         case COMMON_DECISION_TYPE_LFM2_D1:
         case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
         case COMMON_DECISION_TYPE_H2O_LIGHTNING:

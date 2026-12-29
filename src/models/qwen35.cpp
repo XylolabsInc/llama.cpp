@@ -1,6 +1,8 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+#include <cmath>
+
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -28,6 +30,50 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         case 64: type = LLM_TYPE_27B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    const bool has_blocks = ml.get_arr(LLM_KV_LOOP_BLOCKS, loop_blocks, false);
+    const bool has_steps = ml.get_arr(LLM_KV_LOOP_STEPS, loop_steps, false);
+    if (!has_blocks && !has_steps) {
+        return;
+    }
+    if (!has_blocks || !has_steps || loop_blocks.empty() || loop_blocks.size() % 2 || loop_steps.empty() ||
+            hparams.n_layer_nextn || decision_labels.size() != 255 || hparams.causal_attn || !hparams.isolated_prefix) {
+        throw std::runtime_error("invalid Qwen3.5 decision loop configuration");
+    }
+    for (float step : loop_steps) {
+        if (!std::isfinite(step) || step <= 0.0f || step > 1.0f) {
+            throw std::runtime_error("invalid Qwen3.5 decision loop step");
+        }
+    }
+    hparams.f_logit_scale = 1.0f;
+    ml.get_key(LLM_KV_LOGIT_SCALE, hparams.f_logit_scale, false);
+    ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
+    if (!std::isfinite(hparams.f_logit_scale) || !std::isfinite(hparams.f_final_logit_softcapping) ||
+            hparams.f_final_logit_softcapping < 0.0f) {
+        throw std::runtime_error("invalid Qwen3.5 decision logit transform");
+    }
+
+    // Extra laps share weight pointers but have separate KV, convolution and delta state.
+    const uint32_t n_phys = hparams.n_layer_all;
+    uint32_t prev_end = 0;
+    for (size_t i = 0; i < loop_blocks.size(); i += 2) {
+        const uint32_t first = loop_blocks[i], last = loop_blocks[i + 1];
+        if (first < prev_end || first >= last || last > n_phys ||
+                loop_steps.size() - 1 > (LLAMA_MAX_LAYERS - hparams.n_layer_all) / (last - first)) {
+            throw std::runtime_error("invalid Qwen3.5 decision loop block");
+        }
+        prev_end = last;
+        for (size_t lap = 1; lap < loop_steps.size(); ++lap) {
+            for (uint32_t il = first; il < last; ++il) {
+                const uint32_t slot = hparams.n_layer_all++;
+                layer_reuse.push_back(il);
+                hparams.n_head_arr[slot] = hparams.n_head_arr[il];
+                hparams.n_head_kv_arr[slot] = hparams.n_head_kv_arr[il];
+                hparams.n_ff_arr[slot] = hparams.n_ff_arr[il];
+                hparams.is_recr_impl[slot] = hparams.is_recr_impl[il];
+            }
+        }
+    }
 }
 
 void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
@@ -50,7 +96,17 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
 
     // output
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
-    if (has_lm_head()) {
+    if (!loop_blocks.empty()) {
+        const int64_t n_codes = decision_labels.size();
+        if (n_vocab < n_codes) {
+            throw std::runtime_error("Qwen3.5 decision readout has more codes than vocabulary tokens");
+        }
+        output = create_tensor(tn(LLM_TENSOR_DECISION_READOUT, "weight"), {n_embd, n_codes}, 0);
+        if (output->type != GGML_TYPE_F32) {
+            throw std::runtime_error("Qwen3.5 decision readout must be F32");
+        }
+        prec_policy.set_acc(output, GGML_PREC_F32);
+    } else if (has_lm_head()) {
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_out }, TENSOR_NOT_REQUIRED);
 
         // if output is NULL, init from the input tok embed
@@ -137,7 +193,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd },              mtp_flags|TENSOR_NOT_REQUIRED);
     };
 
-    for (int i = 0; i < n_layer; ++i) {
+    for (int i = 0; i < n_layer - (int) layer_reuse.size(); ++i) {
         load_block_trunk(i, trunk_flags);
     }
     for (int i = n_layer; i < n_layer_all; ++i) {
@@ -170,10 +226,10 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
-    ggml_tensor * cur;
-    ggml_tensor * inpL;
+    const auto & qwen = static_cast<const llama_model_qwen35 &>(model);
+    const int n_phys = n_layer - (int) qwen.layer_reuse.size();
 
-    inpL = build_inp_embd(model.tok_embd);
+    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
 
     cb(inpL, "model.input_embed", -1);
 
@@ -182,18 +238,15 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = inpL;
+    auto build_layer = [&](ggml_tensor * input, int il, bool crop_last) {
+        res->t_layer_inp[il] = input;
 
-        ggml_tensor * inpSA = inpL;
+        ggml_tensor * inpSA = input;
 
-        cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * cur = build_norm(input, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         ggml_build_forward_expand(gf, cur);
-
-        const bool crop_last = il == n_layer - 1 && crop_before_nextn(inp_out_ids);
 
         // Determine layer type and build appropriate attention mechanism
         if (hparams.is_recr(il)) {
@@ -233,12 +286,39 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
-        // Input for next layer
-        inpL = cur;
-    }
-    cur = inpL;
+        return cur;
+    };
 
-    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+    size_t block = 0;
+    int slot = n_phys;
+    for (int il = 0; il < n_phys;) {
+        if (block == qwen.loop_blocks.size() || il != (int) qwen.loop_blocks[block]) {
+            inpL = build_layer(inpL, il, il == n_phys - 1 && crop_before_nextn(inp_out_ids));
+            ++il;
+            continue;
+        }
+
+        const int last = qwen.loop_blocks[block + 1];
+        for (size_t lap = 0; lap < qwen.loop_steps.size(); ++lap) {
+            ggml_tensor * next = inpL;
+            for (int i = il; i < last; ++i) {
+                next = build_layer(next, lap == 0 ? i : slot++, false);
+                if (lap > 0) {
+                    ggml_format_name(next, "l_out-%d-lap%zu", i, lap);
+                }
+            }
+            const float step = qwen.loop_steps[lap];
+            inpL = step == 1.0f ? next : ggml_add(ctx0, inpL, ggml_scale(ctx0, ggml_sub(ctx0, next, inpL), step));
+        }
+        il = last;
+        block += 2;
+        if (last == n_phys && crop_before_nextn(inp_out_ids)) {
+            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+        }
+    }
+
+    ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
@@ -262,6 +342,16 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
     // LM head
     cur = build_lora_mm(model.output, cur);
+    if (!qwen.loop_blocks.empty()) {
+        if (hparams.f_logit_scale != 1.0f) {
+            cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
+        }
+        if (const float cap = hparams.f_final_logit_softcapping) {
+            cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f / cap)), cap);
+        }
+        // Keep the logits stride expected by llama_get_logits_ith.
+        cur = ggml_pad(ctx0, cur, model.vocab.n_tokens() - cur->ne[0], 0, 0, 0);
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

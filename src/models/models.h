@@ -3080,6 +3080,9 @@ struct llama_model_qwen3next : public llama_model_base {
 };
 
 struct llama_model_qwen35 : public llama_model_base {
+    std::vector<uint32_t> loop_blocks; // pairs of start and exclusive end indices
+    std::vector<float> loop_steps;
+
     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

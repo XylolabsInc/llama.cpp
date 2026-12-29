@@ -80,6 +80,14 @@ struct server_decision_context {
         return type == COMMON_DECISION_TYPE_CLEF || type == COMMON_DECISION_TYPE_CLEF_OMNI;
     }
 
+    bool is_mobius_flash() const {
+        return type == COMMON_DECISION_TYPE_MOBIUS_FLASH;
+    }
+
+    bool is_mobius() const {
+        return type == COMMON_DECISION_TYPE_MOBIUS || is_mobius_flash();
+    }
+
     bool is_lfm3_d1() const {
         return type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
     }
@@ -145,6 +153,12 @@ struct server_decision_context {
             const mtmd_helper_init_opt & init_opt,
             server_task & task) const;
 
+    // set one complete state and question row per task
+    void fill_tasks_mobius_flash(
+            const json & state,
+            const std::vector<server_decision_question> & questions,
+            std::vector<server_task> & tasks) const;
+
     // set the prompt of all the questions, the result has the scores of all their options, in order
     // mctx is only used if there are files
     void fill_task_joint(
@@ -182,7 +196,8 @@ private:
     std::map<size_t, std::vector<float>> score_bias; // added to the scores of a score question, by number of levels
     std::map<std::string, std::vector<std::pair<double, double>>> calibration; // (raw, calibrated) knots of a typed answer, by name
     size_t n_options_max   = 0;
-    size_t max_input_tokens = 0; // Nemotron decision read limit
+    size_t max_input_tokens = 0; // limit for Nemotron and Mobius
+    size_t mobius_question_list_max = 0;
     bool   isolated_prefix = false; // the model does not let the state see the question
     bool   noul_true_first = false; // noul options are [true, false] instead of [false, true]
     bool   noul_criteria_order = false; // noul options are in the order of the criteria keys, if given
@@ -218,7 +233,8 @@ private:
             const server_decision_question & question,
             size_t variant,
             size_t n_images,
-            bool is_audio = false) const;
+            bool is_audio = false,
+            bool state_only = false) const;
     json render_options(const server_decision_question & question, size_t variant) const;
     // LFM2_D1: label text and tokens of each option
     void d1_labels(const server_decision_question & question, std::vector<std::string> & texts, std::vector<llama_tokens> & groups) const;
