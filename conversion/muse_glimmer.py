@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
+from pathlib import Path
 from typing import Any, Iterable, TYPE_CHECKING
 
 import torch
@@ -8,7 +10,7 @@ import torch
 if TYPE_CHECKING:
     from torch import Tensor
 
-from .base import MmprojModel, ModelBase, TextModel, gguf
+from .base import MmprojModel, ModelBase, TextModel, gguf, logger
 
 
 def _unpermute_for_rope(tensor: "Tensor", n_heads: int) -> "Tensor":
@@ -77,6 +79,117 @@ class MuseGlimmerModel(TextModel):
             )
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+def _is_mobius_checkpoint(dir_model: Path) -> bool:
+    path = dir_model / "decision_config.json"
+    if not path.is_file():
+        return False
+    with path.open(encoding="utf-8") as f:
+        decision = json.load(f)
+    return decision.get("format_id") == "d4-code-readout-v1" and decision.get("base_family") == "muse_glimmer"
+
+
+@ModelBase.register_hparams_loader(_is_mobius_checkpoint)
+def _load_mobius_hparams(dir_model: Path) -> dict[str, Any]:
+    logger.info("gguf: detected mobius-1; skipping vision and box, track, span, relation, extract, verify extensions")
+    hparams = ModelBase.load_hparams(dir_model, False, guess=False)
+    hparams["architectures"] = ["MobiusModel"]
+    with (dir_model / "decision_config.json").open(encoding="utf-8") as f:
+        hparams["decision"] = json.load(f)
+    return hparams
+
+
+@ModelBase.register("MobiusModel")
+class MobiusModel(MuseGlimmerModel):
+    model_arch = gguf.MODEL_ARCH.MUSE_GLIMMER
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        decision = self.hparams["decision"]
+        if decision["mode"] != "prefix_bidir" or decision["layout"]["kind"] != "state-once" or decision["header"] != "light":
+            raise ValueError("unsupported mobius-1 prompt or attention layout")
+        if decision["mask"]["window"] != self.hparams["sliding_window"]:
+            raise ValueError("mobius-1 sliding window does not match the text config")
+        if decision["logit_transform"] != {
+            "multiplier": self.hparams["output_multiplier"], "softcap": self.hparams["final_logit_softcapping"],
+        }:
+            raise ValueError("mobius-1 readout transform does not match the text config")
+        codes = decision["codes"]
+        ids = decision["code_token_ids"]
+        if not (len(set(codes)) == len(codes) == len(set(ids)) == len(ids) == decision["max_options"] == 255):
+            raise ValueError("mobius-1 needs 255 distinct option codes and token IDs")
+        self.hparams["max_position_embeddings"] = decision["engine"]["cap"]
+
+    @classmethod
+    def filter_tensors(cls, item):
+        if not item[0].startswith("model.language_model."):
+            return None
+        return super().filter_tensors(item)
+
+    def set_vocab(self):
+        super().set_vocab()
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model, local_files_only=True)
+        decision = self.hparams["decision"]
+        if [tokenizer.encode(code, add_special_tokens=False) for code in decision["codes"]] != [
+            [i] for i in decision["code_token_ids"]
+        ]:
+            raise ValueError("mobius-1 option codes do not match the tokenizer")
+
+        # Render the fixed text-only chat wrapper with the same arguments as mobius_prompt.chat.
+        marker = "MOBIUS_USER_PROMPT"
+        chat = tokenizer.apply_chat_template(
+            [{"role": "system", "content": decision["layout"]["system_prompt"]},
+             {"role": "user", "content": marker}],
+            tokenize=False, add_generation_prompt=True, reasoning_effort="low", current_date=None,
+        )
+        if chat.count(marker) != 1 or not chat.endswith("<|start|>assistant"):
+            raise ValueError("unexpected mobius-1 chat template")
+        prefix, suffix = chat.split(marker)
+        template = (
+            prefix + decision["layout"]["header_title"]
+            + "{% for text in header %}{{ '\\n' }}{{ loop.index }}. {{ text }}{% endfor %}"
+            "{{ '\\n\\nState:\\n' }}{{ state }}"
+            "{{ '\\n\\nQuestion:\\n' }}{{ instructions }}{{ '\\n\\nOptions:' }}"
+            "{% for o in options %}{{ '\\n' }}{{ o.label }}: {{ o.text }}{% endfor %}"
+            "{{ '\\n\\nReply with only the code of the best option.' }}"
+            + suffix + " to=user<|message|>"
+        )
+        self.gguf_writer.add_chat_template([{"name": "systemone", "template": template}])
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        decision = self.hparams["decision"]
+        self.gguf_writer.add_causal_attention(False)
+        self.gguf_writer.add_isolated_prefix(True)
+        self.gguf_writer.add_decision_type(gguf.DecisionType.MOBIUS)
+        self.gguf_writer.add_decision_labels(decision["codes"])
+
+        temperatures = decision["temperature"]
+        for kind in ("choice", "score", "noul"):
+            value = temperatures.get(kind, temperatures.get("default", 1.0)) if isinstance(temperatures, dict) else temperatures
+            by_count = value if isinstance(value, dict) else {"default": value}
+            for bucket, temperature in {"default": 1.0, **by_count}.items():
+                if not math.isfinite(temperature) or temperature <= 0:
+                    raise ValueError(f"invalid mobius-1 {kind} temperature: {temperature}")
+                name = kind if bucket == "default" else f"{kind}.{bucket}"
+                self.gguf_writer.add_decision_temperature(name, temperature)
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from super().generate_extra_tensors()
+        from safetensors.torch import load_file
+
+        readout = load_file(self.dir_model / "readout.safetensors")["readout"]
+        if tuple(readout.shape) != (len(self.hparams["decision"]["codes"]), self.hparams["hidden_size"]):
+            raise ValueError(f"unexpected mobius-1 readout shape: {tuple(readout.shape)}")
+        yield "mobius_readout.weight", readout.float()
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.DECISION_READOUT, bid):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
 @ModelBase.register("MuseGlimmerForConditionalGeneration")

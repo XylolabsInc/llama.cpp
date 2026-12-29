@@ -1150,6 +1150,7 @@ class MODEL_TENSOR(IntEnum):
     DECISION_SCALES               = auto()
     DECISION_SCORER               = auto()
     DECISION_SCORER_OUT           = auto()
+    DECISION_READOUT              = auto()
     DECISION_QUERY_NORM           = auto()
     DECISION_KEY                  = auto()
     DECISION_QUERY                = auto()
@@ -2199,6 +2200,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DECISION_SCALES:               "decision.scales",
     MODEL_TENSOR.DECISION_SCORER:               "decision.scorer",
     MODEL_TENSOR.DECISION_SCORER_OUT:           "decision.scorer_out",
+    MODEL_TENSOR.DECISION_READOUT:              "decision.readout",
     MODEL_TENSOR.DECISION_QUERY_NORM:           "decision.query_norm",
     MODEL_TENSOR.DECISION_KEY:                  "decision.key",
     MODEL_TENSOR.DECISION_QUERY:                "decision.query",
@@ -4916,6 +4918,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
     MODEL_ARCH.MUSE_GLIMMER: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.DECISION_READOUT,
         MODEL_TENSOR.OUTPUT_NORM,
         MODEL_TENSOR.ATTN_QKV,
         MODEL_TENSOR.ATTN_Q,
@@ -7984,6 +7987,7 @@ class DecisionType:
     PPLX_DECIDER = "pplx-decider"  # same as openjev, label codes of 1 or 2 letters
     VLLM_DECISION2 = "vllm-decision2"  # head over the end token of each option and the last token, one score per option
     VLLM_D3 = "vllm-d3"  # same as pplx-decider, non-causal attention
+    MOBIUS = "vllm-sr-mobius-1"
     LFM2_D1 = "lfm2-d1"  # same as openjev, the labels depend on the question type
     LFM2_D1_OMNI = "lfm2-d1-omni"  # same head as laya on a bidirectional LFM2 trunk, other prompt layout
     LFM3_D1 = "lfm3-d1"  # same as lfm2-d1 on LFM3-VL, full attention layers read the prompt both ways

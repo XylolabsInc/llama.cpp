@@ -429,6 +429,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     if (arch == LLM_ARCH_VLLM_DECISION2) {
         quantize &= name.compare(0, 9, "decision.") != 0;
     }
+    quantize &= name != "decision.readout.weight";
 
     // do not quantize RWKV's small yet 2D weights
     quantize &= name.find("time_mix_first.weight") == std::string::npos;

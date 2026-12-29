@@ -223,7 +223,7 @@ private:
     // LFM2_D1: label text and tokens of each option
     void d1_labels(const server_decision_question & question, std::vector<std::string> & texts, std::vector<llama_tokens> & groups) const;
     // isolated_prefix: scope 1 for the tokens after the state, see llama_batch_ext_set_attn_scope()
-    void set_question_scope(const std::vector<server_decision_question> & questions, const server_decision_question & question, size_t variant, size_t n_files, const std::string & prompt, server_task & task) const;
+    void set_question_scope(const json & state, const std::vector<server_decision_question> & questions, const server_decision_question & question, size_t variant, size_t n_files, const std::string & prompt, server_task & task) const;
     // LFM2_D1, LFM3_D1: label tokens of each output, and its position from the last token of the prompt
     void d1_readout(const server_decision_question & question, bool has_media, std::vector<llama_tokens> & groups, std::vector<int32_t> & offsets) const;
     // LFM3_D1: number question, the label tokens of each grid value if they are all single numbers
@@ -235,6 +235,7 @@ private:
     json render_h2o(const json & state, const server_decision_question & question) const;
     std::string h2o_cut_state(const std::string & text) const;
     std::string h2o_quote(const std::string & text) const;
+    std::string mobius_text(const json & value) const;
     // the texts of the tokens with these attributes, quoted_spellings and quoted_first
     void init_quoted_spellings(uint32_t attrs, size_t min_size);
     // LFM3_D1: a zero-width space after the first character of each special token text (d1 prompt.py: plain)

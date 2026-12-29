@@ -236,6 +236,21 @@ void server_decision_context::init(const llama_model * model) {
         if (model_type == COMMON_DECISION_TYPE_GRANITE_SWITCH) {
             noul_true_first = true;
         }
+    } else if (model_type == COMMON_DECISION_TYPE_MOBIUS) {
+        if (llama_vocab_n_tokens(vocab) < 255) {
+            throw std::runtime_error("mobius decision model needs a vocabulary of at least 255 tokens");
+        }
+        for (uint32_t i = 0; i < 255; i++) {
+            const char * code = llama_model_decision_label(model, i);
+            if (code == nullptr || *code == '\0') {
+                throw std::runtime_error("mobius decision model needs 255 option codes");
+            }
+            label_texts.emplace_back(code);
+            labels.push_back(i); // row in the compact readout
+        }
+        n_options_max = labels.size();
+        max_input_tokens = llama_model_n_ctx_train(model);
+        init_quoted_spellings(LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED, 1);
     } else if (model_type == COMMON_DECISION_TYPE_KEV) {
         // the hidden state of an option is read at the token that ends it
         const auto toks = common_tokenize(vocab, "<|box_end|>", false, true);
@@ -390,14 +405,17 @@ static bool decision_is_payload(const json & val) {
     return val.is_string() || val.is_object() || val.is_array();
 }
 
+static std::string decision_py_lstrip(const std::string & s);
+
 std::vector<server_decision_question> server_decision_context::parse_questions(const json & body, bool support_audio_input) const {
     const bool is_nemotron = type == COMMON_DECISION_TYPE_NEMOTRON_DECISION;
+    const bool is_mobius = type == COMMON_DECISION_TYPE_MOBIUS;
     // lfm2-d1, lfm2-d1-omni, lfm3-d1 and vllm-d3 accept a null state, for example to ask about images only
     const bool null_state = type == COMMON_DECISION_TYPE_LFM2_D1 || type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || type == COMMON_DECISION_TYPE_VLLM_D3 || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
     if (!body.contains("state") || (body.at("state").is_null() && !null_state && !is_nemotron)) {
         throw std::invalid_argument("\"state\" must be provided");
     }
-    if (strict_payload && !decision_is_payload(body.at("state"))) {
+    if ((strict_payload || is_mobius) && !decision_is_payload(body.at("state"))) {
         throw std::invalid_argument("\"state\" must be text, an object or an array");
     }
     if (!body.contains("questions") || !body.at("questions").is_object() || body.at("questions").empty()) {
@@ -409,6 +427,9 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
     if (is_nemotron && body.at("questions").size() > 512) {
         throw std::invalid_argument("this model supports at most 512 questions");
     }
+    if (is_mobius && body.at("questions").size() > 128) {
+        throw std::invalid_argument("this model supports at most 128 questions");
+    }
 
     std::vector<server_decision_question> questions;
     for (const auto & [id, q] : body.at("questions").items()) {
@@ -417,6 +438,9 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
         };
         if (!q.is_object()) {
             throw err("must be an object");
+        }
+        if (is_mobius && decision_py_lstrip(id).empty()) {
+            throw err("question names must be non-blank");
         }
         if (is_nemotron) {
             if (id.empty() || !q.contains("instructions")) {
@@ -434,7 +458,7 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
         const json instructions = q.contains("instructions") ? q.at("instructions") : (is_h2o ? json(std::string()) : json());
         // minicpm-ocr-jev answers one fixed question, the prompt is entirely in the template
         const bool is_ocr_jev = type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV;
-        if (instructions.is_null() && type != COMMON_DECISION_TYPE_VLLM_D3 && !is_h2o && !is_ocr_jev && !is_nemotron) {
+        if (instructions.is_null() && type != COMMON_DECISION_TYPE_VLLM_D3 && !is_h2o && !is_ocr_jev && !is_nemotron && !is_mobius) {
             throw err("\"instructions\" must be provided");
         }
         if (strict_payload && (!decision_is_payload(instructions) || instructions == "")) {
@@ -476,7 +500,7 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 throw err("\"criteria\" must be a non-empty object");
             }
             for (const auto & [key, description] : criteria.items()) {
-                if (is_nemotron && key.empty()) {
+                if ((is_nemotron && key.empty()) || (is_mobius && decision_py_lstrip(key).empty())) {
                     throw err("option keys must be non-empty");
                 }
                 if (strict_payload && (key.empty() || !(description.is_null() || decision_is_payload(description)))) {
@@ -513,11 +537,11 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (!criteria.is_null() && !criteria.is_object()) {
                 throw err("\"criteria\" must be an object");
             }
-            if ((strict_payload || is_nemotron) && criteria.is_object()) {
+            if ((strict_payload || is_nemotron || is_mobius) && criteria.is_object()) {
                 for (const auto & [key, description] : criteria.items()) {
                     if ((key != "false" && key != "true") || (strict_payload && !decision_is_payload(description))) {
                         throw err(std::string("\"criteria\" may only describe \"false\" and \"true\"") +
-                                  (is_nemotron ? "" : " with text, an object or an array"));
+                                  (strict_payload ? " with text, an object or an array" : ""));
                     }
                 }
             }
@@ -707,6 +731,31 @@ server_decision_params server_decision_context::parse_params(const json & body) 
 }
 
 json server_decision_context::parse_state(const json & body, std::vector<raw_buffer> & files) const {
+    if (type == COMMON_DECISION_TYPE_MOBIUS) {
+        const auto media_error = std::invalid_argument("mobius-1 only supports text decisions, without images or other media");
+        for (const char * key : {"assets", "files", "images", "audio", "videos"}) {
+            if (body.contains(key) && !body.at(key).empty()) {
+                throw media_error;
+            }
+        }
+        const json & state = body.at("state");
+        const json & messages = state.is_object() && state.contains("messages") ? state.at("messages") : state;
+        if (messages.is_array()) {
+            for (const auto & msg : messages) {
+                if (!msg.is_object() || !msg.contains("content") || !msg.at("content").is_array()) {
+                    continue;
+                }
+                for (const auto & part : msg.at("content")) {
+                    const auto kind = json_value(part, "type", std::string());
+                    if (kind == "image" || kind == "image_url" || kind == "input_image" || kind == "input_audio" ||
+                        kind == "video" || kind == "video_url" || kind == "input_video") {
+                        throw media_error;
+                    }
+                }
+            }
+        }
+        return state;
+    }
     if (type == COMMON_DECISION_TYPE_NEMOTRON_DECISION) {
         for (const auto & [key, value] : body.items()) {
             if (key == "assets") {
@@ -1217,6 +1266,37 @@ static std::string decision_py_dumps(const json & val, int indent, const std::st
     return out;
 }
 
+static std::string decision_mobius_describe(const json & val) {
+    return val.is_string() ? val.get<std::string>() : decision_py_dumps(val, -1, ", ", ": ", false);
+}
+
+static std::string decision_mobius_state(const json & state) {
+    return state.is_null() || state == "" ? "(empty)" : decision_mobius_describe(state);
+}
+
+std::string server_decision_context::mobius_text(const json & value) const {
+    std::string text = decision_mobius_describe(value);
+    // mobius_prompt.literal_special_tokens also rejects the original D4 control spellings.
+    for (const char * spelling : {"<bos>", "<eos>", "<pad>", "<|turn>", "<turn|>", "<|channel>", "<channel|>",
+                                  "<|think|>", "<|image|>", "<|video|>", "<|audio|>", "<|image>", "<image|>",
+                                  "<|audio>", "<audio|>"}) {
+        if (text.find(spelling) != std::string::npos) {
+            throw std::invalid_argument(std::string("mobius-1 input contains a control token: ") + spelling);
+        }
+    }
+    for (size_t i = text.find_first_of(quoted_first); i != std::string::npos; i = text.find_first_of(quoted_first, i + 1)) {
+        for (const auto & spelling : quoted_spellings) {
+            if (text.compare(i, spelling.size(), spelling) == 0) {
+                throw std::invalid_argument("mobius-1 input contains a control token: " + spelling);
+            }
+        }
+    }
+    string_replace_all(text, "<|", "< |");
+    string_replace_all(text, "<image>", "< image>");
+    string_replace_all(text, "<video>", "< video>");
+    return text;
+}
+
 // a state longer than max_state_tokens keeps its head and its tail around a "..." line
 std::string server_decision_context::h2o_cut_state(const std::string & text) const {
     // a byte-level BPE never has more tokens than bytes
@@ -1616,6 +1696,7 @@ std::string server_decision_context::d1_typed_text(const server_decision_questio
 json server_decision_context::render_options(const server_decision_question & question, size_t variant) const {
     const size_t n_options = question.options.size();
 
+    std::vector<std::string> score_levels;
     std::vector<std::string>  d1_texts;
     std::vector<llama_tokens> d1_groups;
     if (type == COMMON_DECISION_TYPE_LFM2_D1 || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) {
@@ -1635,6 +1716,22 @@ json server_decision_context::render_options(const server_decision_question & qu
             if (!opt.description.is_null()) {
                 option["description"] = decision_kev_text(opt.description);
             }
+        }
+        if (type == COMMON_DECISION_TYPE_MOBIUS) {
+            std::string text;
+            if (question.type == SERVER_DECISION_QUESTION_NOUL) {
+                text = decision_is_truthy(opt.description) ? decision_mobius_describe(opt.description) :
+                       (opt.key == "true" ? "Yes / true" : "No / false");
+            } else if (question.type == SERVER_DECISION_QUESTION_SCORE) {
+                text = decision_mobius_describe(opt.description);
+                if (std::find(score_levels.begin(), score_levels.end(), text) != score_levels.end()) {
+                    throw std::invalid_argument("questions." + question.id + ": score levels must be distinct");
+                }
+                score_levels.push_back(text);
+            } else {
+                text = opt.description.is_null() ? opt.key : opt.key + ": " + decision_mobius_describe(opt.description);
+            }
+            option["text"] = mobius_text(text);
         }
         if (!label_texts.empty()) {
             option["label"] = label_texts[i];
@@ -1675,6 +1772,18 @@ std::string server_decision_context::render(
         {"state",        state},
         {"options",      render_options(question, variant)},
     };
+
+    if (type == COMMON_DECISION_TYPE_MOBIUS) {
+        auto instructions = [this](const server_decision_question & q) {
+            return decision_is_truthy(q.instructions) ? mobius_text(q.instructions) : std::string("Choose the best matching option.");
+        };
+        inp["state"] = mobius_text(decision_mobius_state(state));
+        inp["instructions"] = instructions(question);
+        inp["header"] = json::array();
+        for (const auto & q : questions) {
+            inp["header"].push_back(instructions(q));
+        }
+    }
 
     // the nimble prompt lists all the questions of the request
     if (type == COMMON_DECISION_TYPE_NIMBLE) {
@@ -1798,7 +1907,7 @@ void server_decision_context::fill_task(
     }
 
     if (type == COMMON_DECISION_TYPE_OPENJEV || type == COMMON_DECISION_TYPE_GRANITE_SWITCH || type == COMMON_DECISION_TYPE_LEV || type == COMMON_DECISION_TYPE_NIMBLE || type == COMMON_DECISION_TYPE_PPLX_DECIDER || type == COMMON_DECISION_TYPE_VLLM_D3 ||
-        type == COMMON_DECISION_TYPE_H2O_LIGHTNING) {
+        type == COMMON_DECISION_TYPE_H2O_LIGHTNING || type == COMMON_DECISION_TYPE_MOBIUS) {
         // lev reads the ratings of a noul question at its first labels, not at the digits
         task.decision.labels.assign(labels.begin(), labels.begin() + n_outputs(question));
     }
@@ -1837,12 +1946,16 @@ void server_decision_context::fill_task(
             }
             task.tokens = process_mtmd_prompt(mctx, prompt, media, opt);
             set_label_pos();
-            set_question_scope(questions, question, variant, files.size(), prompt, task);
+            set_question_scope(state, questions, question, variant, files.size(), prompt, task);
             return;
         }
     }
 
     llama_tokens tokens = common_tokenize(vocab, prompt, false, true);
+    if (type == COMMON_DECISION_TYPE_MOBIUS && tokens.size() > max_input_tokens) {
+        throw std::invalid_argument(string_format("the request needs %zu positions; mobius-1 reads at most %zu",
+                                                  tokens.size(), max_input_tokens));
+    }
     if (type == COMMON_DECISION_TYPE_LAYA) {
         fill_task_laya(tokens, question, task);
     }
@@ -1860,10 +1973,11 @@ void server_decision_context::fill_task(
     }
     task.tokens = server_tokens(tokens, false);
     set_label_pos();
-    set_question_scope(questions, question, variant, files.size(), prompt, task);
+    set_question_scope(state, questions, question, variant, files.size(), prompt, task);
 }
 
 void server_decision_context::set_question_scope(
+        const json & state,
         const std::vector<server_decision_question> & questions,
         const server_decision_question & question,
         size_t variant,
@@ -1874,20 +1988,32 @@ void server_decision_context::set_question_scope(
         return;
     }
 
-    // the text after the state does not depend on the state, find it with a placeholder state
-    const std::string placeholder = "<decision-state>";
-    const std::string lone = render(json(placeholder), questions, question, variant, n_files);
-    const size_t pos = lone.find(placeholder);
-    const std::string suffix = pos == std::string::npos ? "" : lone.substr(pos + placeholder.size());
-    if (suffix.empty() || !string_ends_with(prompt, suffix)) {
-        throw std::runtime_error("unexpected layout of the decision prompt");
+    size_t suffix_size;
+    if (type == COMMON_DECISION_TYPE_MOBIUS) {
+        const std::string head = "State:\n" + decision_mobius_state(state);
+        const size_t pos = prompt.find(head + "\n\nQuestion:\n");
+        if (pos == std::string::npos) {
+            throw std::invalid_argument("mobius-1 prompt has no state segment followed by the question block");
+        }
+        suffix_size = prompt.size() - pos - head.size();
+    } else {
+        // the text after the state does not depend on the state, find it with a placeholder state
+        const std::string placeholder = "<decision-state>";
+        const std::string lone = render(json(placeholder), questions, question, variant, n_files);
+        const size_t pos = lone.find(placeholder);
+        const std::string suffix = pos == std::string::npos ? "" : lone.substr(pos + placeholder.size());
+        if (suffix.empty() || !string_ends_with(prompt, suffix)) {
+            throw std::runtime_error("unexpected layout of the decision prompt");
+        }
+        suffix_size = suffix.size();
     }
 
     // a token that spans the end of the state belongs to the question
     // do not tokenize the state alone, its trailing whitespace can give other tokens
-    const llama_tokens tokens = common_tokenize(vocab, prompt, false, true);
+    const llama_tokens tokens = type == COMMON_DECISION_TYPE_MOBIUS ? task.tokens.get_text_tokens() :
+                                common_tokenize(vocab, prompt, false, true);
     size_t n_question = 0;
-    for (size_t n_bytes = 0; n_bytes < suffix.size() && n_question < tokens.size(); n_question++) {
+    for (size_t n_bytes = 0; n_bytes < suffix_size && n_question < tokens.size(); n_question++) {
         n_bytes += common_token_to_piece(vocab, tokens[tokens.size() - 1 - n_question], true).size();
     }
     if (n_question >= task.tokens.size()) {
@@ -2444,6 +2570,8 @@ float server_decision_context::get_temperature(const server_decision_question & 
     std::string bucket;
     if (type == COMMON_DECISION_TYPE_LEV) {
         bucket = n <= 8 ? "small" : n <= 26 ? "mid" : "large";
+    } else if (type == COMMON_DECISION_TYPE_MOBIUS) {
+        bucket = n <= 2 ? "2" : n <= 4 ? "3-4" : n <= 9 ? "5-9" : "10+";
     } else {
         bucket = n <= 2 ? "2" : n <= 5 ? "3_5" : n <= 10 ? "6_10" : "11";
     }

@@ -7017,6 +7017,8 @@ void server_routes::init_routes() {
 
         // one task per variant of each question, or one task for all the questions, or per packed set
         const bool is_packed = decision.is_joint() || !set_ends.empty();
+        const bool return_tokens = decision.type == COMMON_DECISION_TYPE_MOBIUS && json_value(body, "return_tokens", false);
+        json prompts = json::object();
         auto & rd = res->rd;
         {
             std::vector<server_task> tasks;
@@ -7049,6 +7051,13 @@ void server_routes::init_routes() {
                         server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                         task.id = rd.get_new_id();
                         decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        if (return_tokens) {
+                            const auto & scope = task.decision.attn_scope;
+                            prompts[question.id] = {
+                                {"tokens", task.tokens.get_text_tokens()},
+                                {"state_length", std::find(scope.begin(), scope.end(), 1) - scope.begin()},
+                            };
+                        }
                         tasks.push_back(std::move(task));
                     }
                 }
@@ -7097,14 +7106,18 @@ void server_routes::init_routes() {
             answers[question.id] = decision.format_answer(question, scores, !files.empty(), dparams);
         }
 
-        res->ok(json{
+        json result = {
             {"model",   meta->model_name},
             {"answers", answers},
             {"usage",   {
                 {"input_tokens",  n_tokens},
                 {"output_tokens", 0},
             }},
-        });
+        };
+        if (return_tokens) {
+            result["prompts"] = std::move(prompts);
+        }
+        res->ok(result);
         return res;
     };
 

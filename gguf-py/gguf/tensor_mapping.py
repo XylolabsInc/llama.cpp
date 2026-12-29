@@ -1734,6 +1734,10 @@ class TensorNameMap:
             "decision_head.scalar",          # vllm-decision2
         ),
 
+        MODEL_TENSOR.DECISION_READOUT: (
+            "mobius_readout",
+        ),
+
         MODEL_TENSOR.DECISION_QUERY_NORM: (
             "decision_head.query_norm",  # vllm-decision2
         ),

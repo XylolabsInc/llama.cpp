@@ -13,6 +13,13 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     load_swa_pattern(ml, 4);
     hparams.rope_pattern = hparams.is_swa_impl;
 
+    if (!decision_labels.empty()) {
+        if (decision_labels.size() != 255 || hparams.causal_attn || !hparams.isolated_prefix) {
+            throw std::runtime_error("invalid Muse Glimmer decision readout or attention configuration");
+        }
+        hparams.non_causal_type = LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY;
+    }
+
     switch (hparams.n_layer()) {
         case 52: type = LLM_TYPE_30B; break;
         default: type = LLM_TYPE_UNKNOWN;
@@ -24,7 +31,19 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
 
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+    if (decision_labels.empty()) {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+    } else {
+        const int64_t n_codes = decision_labels.size();
+        if (n_vocab < n_codes) {
+            throw std::runtime_error("Muse Glimmer decision readout has more codes than vocabulary tokens");
+        }
+        output = create_tensor(tn(LLM_TENSOR_DECISION_READOUT, "weight"), {n_embd, n_codes}, 0);
+        if (output->type != GGML_TYPE_F32) {
+            throw std::runtime_error("Muse Glimmer decision readout must be F32");
+        }
+        prec_policy.set_acc(output, GGML_PREC_F32);
+    }
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -180,6 +199,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
     }
 
+    if (!model.decision_labels.empty()) {
+        // Keep the logits stride expected by llama_get_logits_ith. The server reads only the code rows.
+        cur = ggml_pad(ctx0, cur, model.vocab.n_tokens() - cur->ne[0], 0, 0, 0);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
