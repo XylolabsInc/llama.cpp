@@ -6,6 +6,7 @@
 void llama_model_deepseek32::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_ATTENTION_LATENT_NORM_RMS_EPS,  hparams.f_norm_rms_eps_latent, false);
     hparams.f_norm_eps = 1e-6;  // eps for layer norm
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
@@ -28,10 +29,28 @@ void llama_model_deepseek32::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
 
-    // Expert gating function
-    ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func);
+    uint32_t n_indexer_types = 0;
+    if (ml.get_arr_n(LLM_KV_ATTENTION_INDEXER_TYPES, n_indexer_types, false)) {
+        if (n_indexer_types < hparams.n_layer()) {
+            throw std::runtime_error("DEEPSEEK32 attention.indexer.types is shorter than block_count");
+        }
+        GGML_ASSERT(n_indexer_types <= LLAMA_MAX_LAYERS);
+        ml.get_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl);
+        if (!hparams.is_indexer_full(0)) {
+            throw std::runtime_error("DEEPSEEK32 layer 0 must use a full indexer");
+        }
+    } else {
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            hparams.is_indexer_full_impl[il] = 1;
+        }
+    }
 
-    if (ml.get_key(LLM_KV_ROPE_SCALING_YARN_LOG_MUL, hparams.rope_yarn_log_mul, 0.0f)) {
+    // Expert gating function and reference router semantics (FP32 router matmul, +1e-20 norm denom)
+    ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func);
+    hparams.expert_router_f32       = true;
+    hparams.expert_weights_norm_eps = 1e-20f;
+
+    if (ml.get_key(LLM_KV_ROPE_SCALING_YARN_LOG_MUL, hparams.rope_yarn_log_mul, false)) {
         // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
         // cancel the factor from the convert script
         hparams.rope_yarn_log_mul /= 0.1f;
@@ -100,19 +119,22 @@ void llama_model_deepseek32::load_arch_tensors(llama_model_loader & ml) {
 
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, flags);
 
-        // DSA indexer
-        layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {hparams.indexer_head_size}, flags);
-        layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {hparams.indexer_head_size}, flags);
-        layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, hparams.indexer_n_head}, flags);
-        layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, hparams.indexer_head_size}, flags);
-        layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, hparams.indexer_n_head * hparams.indexer_head_size}, flags);
+        // DSA indexer: only "full" trunk layers (and legacy MTP blocks) own indexer weights;
+        // "shared" trunk layers reuse the top-k indices of the last preceding "full" layer.
+        if (i >= n_layer || hparams.is_indexer_full(i)) {
+            layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {hparams.indexer_head_size}, flags);
+            layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {hparams.indexer_head_size}, flags);
+            layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, hparams.indexer_n_head}, flags);
+            layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, hparams.indexer_head_size}, flags);
+            layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, hparams.indexer_n_head * hparams.indexer_head_size}, flags);
+        }
         if (i < (int) hparams.n_layer_dense_lead) {
             layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, flags);
             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, flags);
             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, flags);
         } else {
             layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, flags);
-            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
+            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED | flags);
 
             if (n_expert == 0) {
                 throw std::runtime_error("n_expert must be > 0");
@@ -200,6 +222,19 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    auto build_latent_norm = [&](ggml_tensor * x, ggml_tensor * w, int il) -> ggml_tensor * {
+        if (hparams.f_norm_rms_eps_latent > 0.0f) {
+            x = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps_latent);
+            cb(x, "norm", il);
+            x = ggml_mul(ctx0, x, w);
+            return x;
+        }
+        return build_norm(x, w, nullptr, LLM_NORM_RMS, il);
+    };
+
+    // Carried across layers so "shared" DSA layers reuse the last preceding "full" layer's top_k.
+    ggml_tensor * top_k = nullptr;
+
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
 
@@ -212,13 +247,11 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
             ggml_tensor * qr = ggml_mul_mat(ctx0, model.layers[il].wq_a, cur);
             cb(qr, "qr", il);
 
-            qr = build_norm(qr, model.layers[il].attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+            qr = build_latent_norm(qr, model.layers[il].attn_q_a_norm, il);
             cb(qr, "qr", il);
 
-            ggml_tensor * top_k = nullptr;
-
             // lightning indexer
-            {
+            if (hparams.is_indexer_full(il)) {
                 ggml_tensor * indexer_q = ggml_mul_mat(ctx0, model.layers[il].indexer_attn_q_b, qr);
                 cb(indexer_q, "indexer_q", il);
 
@@ -239,10 +272,12 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
                 cb(indexer_k, "indexer_k", il);
 
                 // perform Hadamard transform on indexer q and k
-                indexer_q = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_q);
-                cb(indexer_q, "indexer_q", il);
-                indexer_k = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_k);
-                cb(indexer_k, "indexer_k", il);
+                if (il < (int) inp_attn_dsa->self_k_rot_lid.size() && inp_attn_dsa->self_k_rot_lid[il]) {
+                    indexer_q = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_q);
+                    cb(indexer_q, "indexer_q", il);
+                    indexer_k = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_k);
+                    cb(indexer_k, "indexer_k", il);
+                }
 
                 // store indexer keys to KV cache
                 const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();
@@ -272,6 +307,8 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
                 uint32_t n_top_k = indexer_score->ne[0] < n_indexer_top_k ? indexer_score->ne[0] : n_indexer_top_k;
                 top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
                 cb(top_k, "top_k", il);
+            } else {
+                GGML_ASSERT(top_k != nullptr && "shared DSA layer requires a preceding full indexer layer");
             }
 
             ggml_tensor * q = ggml_mul_mat(ctx0, model.layers[il].wq_b, qr);
@@ -311,7 +348,7 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
             k_pe = build_rope(k_pe, inp_pos, il);
             cb(k_pe, "k_pe", il);
 
-            kv_cmpr = build_norm(kv_cmpr, model.layers[il].attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
+            kv_cmpr = build_latent_norm(kv_cmpr, model.layers[il].attn_kv_a_norm, il);
             cb(kv_cmpr, "kv_cmpr", il);
 
             // MLA attention
@@ -521,10 +558,20 @@ llama_model_deepseek32::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     // self-attention: dense MLA, same construction as the deepseek2 trunk graph
     {
+        auto build_latent_norm = [&](ggml_tensor * x, ggml_tensor * w) -> ggml_tensor * {
+            if (hparams.f_norm_rms_eps_latent > 0.0f) {
+                x = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps_latent);
+                cb(x, "norm", il);
+                x = ggml_mul(ctx0, x, w);
+                return x;
+            }
+            return build_norm(x, w, nullptr, LLM_NORM_RMS, il);
+        };
+
         ggml_tensor * q = ggml_mul_mat(ctx0, layer.wq_a, cur);
         cb(q, "mtp_q", il);
 
-        q = build_norm(q, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+        q = build_latent_norm(q, layer.attn_q_a_norm);
         cb(q, "mtp_q", il);
 
         q = ggml_mul_mat(ctx0, layer.wq_b, q);
@@ -564,7 +611,7 @@ llama_model_deepseek32::graph_mtp::graph_mtp(const llm_graph_params & params)
         k_pe = build_rope(k_pe, inp_pos, il);
         cb(k_pe, "mtp_k_pe", il);
 
-        kv_cmpr = build_norm(kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
+        kv_cmpr = build_latent_norm(kv_cmpr, layer.attn_kv_a_norm);
         cb(kv_cmpr, "mtp_kv_cmpr", il);
 
         // {n_embd_head_qk_nope, n_tokens, n_head}

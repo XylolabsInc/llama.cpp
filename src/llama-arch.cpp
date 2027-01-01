@@ -1633,6 +1633,8 @@ bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_FLINT:
         case LLM_ARCH_LAGUNA:
+        case LLM_ARCH_XING4_0:
+        case LLM_ARCH_DEEPSEEK32:  // Xing4.1 GGUFs declare deepseek32
             return true;
         default:
             return false;
